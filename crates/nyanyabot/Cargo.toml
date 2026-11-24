@@ -26,6 +26,7 @@ hex = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
+hyper-rustls = { workspace = true }
 hyper-util = { workspace = true }
 mime_guess = { workspace = true }
 parking_lot = { workspace = true }

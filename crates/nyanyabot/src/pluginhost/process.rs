@@ -274,6 +274,18 @@ impl PluginHost {
             };
             let base_id = probe.descriptor.plugin_id.clone();
             let deps = probe.descriptor.dependencies.clone();
+            // 非 OneBot 协议下，语义完全建立在「底层就是 OneBot」之上的插件不再
+            // 成立：它转发给下游的会是翻译产物，下游客户端会踩到所有降级缺失。
+            // 这里显式跳过并告警，而不是让它半死不活地跑着。
+            if is_onebot_only_plugin(&base_id) && cfg.protocols.has_non_onebot() {
+                warn!(
+                    plugin_id = %base_id,
+                    active_protocols = ?cfg.protocols.active_protocol_names(),
+                    "skipping OneBot-only plugin because a non-OneBot protocol is active"
+                );
+                let _ = self.discard_unregistered(probe).await;
+                continue;
+            }
             let _ = self.discard_unregistered(probe).await;
             probes.push((path, base_id, deps));
         }
@@ -965,6 +977,20 @@ async fn read_readiness<R: tokio::io::AsyncRead + Unpin>(stdout: R) -> Result<Re
     Ok(readiness)
 }
 
+/// 语义完全建立在「底层就是 OneBot」之上的插件。
+///
+/// 目前只有 OneBot 桥：它把上游事件原样转发给下游 WS 客户端，并把下游发来的
+/// OneBot action 回灌宿主。底层换成 Milky / Satori 之后，它转发出去的是「被翻译
+/// 成 OneBot 形状」的事件，下游客户端以为自己在跟真的 OneBot 说话，会踩到所有
+/// 能力降级（缺字段、action 不支持）。
+///
+/// 因此这类插件在非 OneBot 协议下应当跳过加载，而不是带着残缺语义运行。
+const ONE_BOT_ONLY_PLUGINS: &[&str] = &["external.amiabot-onebot-websocket-client"];
+
+fn is_onebot_only_plugin(plugin_id: &str) -> bool {
+    ONE_BOT_ONLY_PLUGINS.contains(&plugin_id)
+}
+
 fn list_plugin_executables(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
@@ -1229,6 +1255,33 @@ mod tests {
             instance_ids_for("external.echo", &cfg, false),
             vec!["external.echo".to_string()]
         );
+    }
+
+    #[test]
+    fn onebot_only_plugin_list_matches() {
+        assert!(is_onebot_only_plugin(
+            "external.amiabot-onebot-websocket-client"
+        ));
+        assert!(!is_onebot_only_plugin("external.echo"));
+        assert!(!is_onebot_only_plugin("builtin.status"));
+        assert!(!is_onebot_only_plugin(""));
+    }
+
+    #[test]
+    fn onebot_only_plugin_skipped_only_with_non_onebot_protocol() {
+        // 纯 OneBot 部署：即便插件在名单里也应照常加载
+        let onebot_only = AppConfig::default();
+        assert!(!onebot_only.protocols.has_non_onebot());
+
+        // 启用 Milky 后：名单内插件应被跳过
+        let mut with_milky = AppConfig::default();
+        with_milky.protocols.milky = Some(json!({"enabled": true, "endpoint": "http://127.0.0.1:8080"}));
+        assert!(with_milky.protocols.has_non_onebot());
+
+        // 显式关闭 Milky 则回到纯 OneBot 行为
+        let mut milky_off = AppConfig::default();
+        milky_off.protocols.milky = Some(json!({"enabled": false}));
+        assert!(!milky_off.protocols.has_non_onebot());
     }
 
     #[test]

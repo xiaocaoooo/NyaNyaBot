@@ -161,12 +161,21 @@ impl Dispatcher {
 
         self.stats.inc_recv();
 
-        // Group-chat only for commands
-        if message_type != "group" {
-            self.stats.inc_filtered_non_group();
-            debug!(%message_type, user_id, "filtered non-group message for commands");
-            return;
-        }
+        // 命令监听对群聊、私聊与临时会话一视同仁。
+        //
+        // 历史行为只放行 `message_type == "group"`，导致私聊命令永远不触发。多协议
+        // 改造会放大这个缺陷（Milky 的 `message_scene == "friend"`、Satori 的
+        // `Channel.Type.DIRECT` 都是明确的私聊语义），因此这里放开限制。
+        //
+        // 仍然只处理 `post_type == "message"`（上面已判断），`notice` / `request` /
+        // `meta_event` 依旧只交给事件监听器。`group_id` 在私聊场景为 0，权限判定沿用
+        // 既有逻辑（0 表示无群上下文）。
+        debug!(
+            %message_type,
+            user_id,
+            group_id,
+            "dispatching message to command listeners"
+        );
 
         // Filter messages from connected bots (self/other bots)
         if let Some(ws) = &self.reverse_ws {

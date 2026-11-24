@@ -198,7 +198,14 @@ async fn boot() -> (String, String, tempfile::TempDir) {
         .unwrap();
     let onebot = nyanyabot::onebot::reversews::Server::new(store.clone(), stats.clone());
     let trigger = nyanyabot::triggerlog::Recorder::new(&store.get().trigger_log);
-    let web = WebServer::new(store, pm, stats, host, onebot, trigger, None);
+    let protocols = std::sync::Arc::new({
+        let mut reg = nyanyabot::protocol::ProtocolRegistry::new();
+        reg.register(std::sync::Arc::new(
+            nyanyabot::protocol::onebot::OneBotAdapter::new(onebot.clone()),
+        ));
+        reg
+    });
+    let web = WebServer::new(store, pm, stats, host, onebot, protocols, trigger, None);
     let web2 = web.clone();
     tokio::spawn(async move {
         web2.serve().await.unwrap();

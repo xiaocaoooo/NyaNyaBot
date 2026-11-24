@@ -86,12 +86,20 @@ async fn host_rest_and_plugins_smoke() {
 
     let onebot = nyanyabot::onebot::reversews::Server::new(store.clone(), stats.clone());
     let trigger = nyanyabot::triggerlog::Recorder::new(&store.get().trigger_log);
+    let protocols = std::sync::Arc::new({
+        let mut reg = nyanyabot::protocol::ProtocolRegistry::new();
+        reg.register(std::sync::Arc::new(
+            nyanyabot::protocol::onebot::OneBotAdapter::new(onebot.clone()),
+        ));
+        reg
+    });
     let web = WebServer::new(
         store.clone(),
         pm.clone(),
         stats.clone(),
         host.clone(),
         onebot,
+        protocols,
         trigger,
         None,
     );

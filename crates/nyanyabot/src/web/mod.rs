@@ -26,6 +26,7 @@ use crate::config::{
     Store, apply_config_patch, normalize_string_map, string_maps_equal, validate_env_key,
 };
 use crate::onebot::reversews::Server as ReverseWsServer;
+use crate::protocol::ProtocolRegistry;
 use crate::plugin::Manager;
 use crate::pluginhost::PluginHost;
 use crate::stats::Stats;
@@ -51,6 +52,9 @@ pub(super) struct WebInner {
     pub(super) stats: Arc<Stats>,
     pub(super) host: Arc<PluginHost>,
     pub(super) reverse_ws: Arc<ReverseWsServer>,
+    /// 多协议注册表。`reverse_ws` 只覆盖 OneBot；纯 Milky / Satori 部署下它没有
+    /// 任何连接，因此凡是"要调协议 API"的地方都必须走这里。
+    pub(super) protocols: Arc<ProtocolRegistry>,
     pub(super) trigger: Arc<TriggerRecorder>,
     pub(super) chatlog: Option<Arc<ChatRecorder>>,
     pub(super) sessions: Mutex<HashMap<String, Instant>>,
@@ -58,12 +62,15 @@ pub(super) struct WebInner {
 }
 
 impl WebServer {
+    // 构造器：依赖项多且都必需，拆成 builder 反而让调用点更啰嗦。
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: Arc<Store>,
         pm: Arc<Manager>,
         stats: Arc<Stats>,
         host: Arc<PluginHost>,
         reverse_ws: Arc<ReverseWsServer>,
+        protocols: Arc<ProtocolRegistry>,
         trigger: Arc<TriggerRecorder>,
         chatlog: Option<Arc<ChatRecorder>>,
     ) -> Arc<Self> {
@@ -74,6 +81,7 @@ impl WebServer {
                 stats,
                 host,
                 reverse_ws,
+                protocols,
                 trigger,
                 chatlog,
                 sessions: Mutex::new(HashMap::new()),
@@ -564,16 +572,18 @@ async fn api_info(State(state): State<Arc<WebInner>>, Query(params): Query<InfoQ
         }
     };
 
-    let bot_ids = state.reverse_ws.get_bot_ids();
-    if bot_ids.is_empty() {
+    // `reverse_ws` 只覆盖 OneBot。纯 Milky / Satori 部署下它没有任何连接，
+    // 所以可用性判断以协议注册表为准，而不是以反向 WS 连接数为准。
+    let onebot_ids = state.reverse_ws.get_bot_ids();
+    if onebot_ids.is_empty() && state.protocols.is_empty() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "onebot not connected"})),
+            Json(json!({"error": "no protocol backend configured"})),
         )
             .into_response();
     }
 
-    let mut selected = bot_ids[0];
+    let mut selected = onebot_ids.first().copied().unwrap_or(0);
     if let Some(self_id) = params.self_id {
         selected = self_id;
     } else if type_str == "group" {
@@ -585,11 +595,7 @@ async fn api_info(State(state): State<Arc<WebInner>>, Query(params): Query<InfoQ
         }
     }
 
-    let resp = match state
-        .reverse_ws
-        .call_with_bot(selected, action, call_params)
-        .await
-    {
+    let resp = match state.protocols.call(selected, action, call_params).await {
         Ok(r) => r,
         Err(err) => {
             return (

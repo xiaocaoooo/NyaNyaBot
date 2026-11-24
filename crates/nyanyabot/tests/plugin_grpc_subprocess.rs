@@ -348,8 +348,16 @@ async fn subprocess_start_timeout_fails_fast() {
     // temporarily we can't change START_TIMEOUT (10s) — still validates error path with a hanging process
     // To keep CI fast, spawn a tiny shell that never writes readiness but exits after short delay?
     // Better: use `true` which exits immediately without readiness -> read error, not timeout.
+    //
+    // `true` 的位置随平台/发行版而变：Linux 一般在 /bin/true（或 /usr/bin/true），
+    // macOS 只有 /usr/bin/true。这里按顺序取第一个存在的，避免测试因环境而误报。
+    let true_bin = ["/bin/true", "/usr/bin/true"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+        .expect("no 'true' executable found on this platform");
     let err = host
-        .load_exec(PathBuf::from("/bin/true"))
+        .load_exec(true_bin)
         .await
         .expect_err("non-plugin must fail");
     let msg = format!("{err:#}");

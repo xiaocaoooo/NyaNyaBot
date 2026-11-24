@@ -44,6 +44,72 @@ pub struct AppConfig {
     pub bot_access: BotAccessConfig,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub plugin_env: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "ProtocolsConfig::is_empty")]
+    pub protocols: ProtocolsConfig,
+}
+
+/// 非 OneBot 协议配置。
+///
+/// 这里故意用 `Value` 承载各协议的配置，而不是在此处 import 各适配器自己的
+/// `*Settings` 类型：这样新增协议时不需要改 `config` 模块，也避免配置层与
+/// 传输层互相引用。反序列化发生在上层（`App`）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ProtocolsConfig {
+    /// Milky 配置；`None` 表示不启用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milky: Option<Value>,
+    /// Satori 配置；`None` 表示不启用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub satori: Option<Value>,
+}
+
+impl ProtocolsConfig {
+    pub fn is_empty(&self) -> bool {
+        self.milky.is_none() && self.satori.is_none()
+    }
+
+    /// 是否配置了任一非 OneBot 协议。
+    ///
+    /// 判定规则：配置段存在，且没有显式写成 `"enabled": false`。
+    /// 这样既允许省略 `enabled`（存在即视为启用），也允许显式关闭。
+    ///
+    /// 用途：部分插件（如 `external.amiabot-onebot-websocket-client`）的语义完全
+    /// 建立在「底层就是 OneBot」之上，底层换成 Milky / Satori 后它转发出去的事件
+    /// 已经是被翻译过的形状，继续运行只会让下游客户端踩到降级缺失。这类插件需要
+    /// 按此判定被跳过加载。
+    pub fn has_non_onebot(&self) -> bool {
+        fn active(slot: &Option<Value>) -> bool {
+            match slot {
+                None => false,
+                Some(v) => v
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            }
+        }
+        active(&self.milky) || active(&self.satori)
+    }
+
+    /// 当前启用的非 OneBot 协议名列表，用于日志提示。
+    pub fn active_protocol_names(&self) -> Vec<&'static str> {
+        fn active(slot: &Option<Value>) -> bool {
+            match slot {
+                None => false,
+                Some(v) => v
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            }
+        }
+        let mut names = Vec::new();
+        if active(&self.milky) {
+            names.push("milky");
+        }
+        if active(&self.satori) {
+            names.push("satori");
+        }
+        names
+    }
 }
 
 fn is_zero_i32(v: &i32) -> bool {
@@ -56,6 +122,7 @@ impl Default for AppConfig {
             onebot: OneBotConfig {
                 reverse_ws: ReverseWSConfig {
                     listen_addr: DEFAULT_REVERSE_WS_LISTEN.into(),
+                    access_token: String::new(),
                 },
             },
             webui: WebUIConfig {
@@ -86,6 +153,7 @@ impl Default for AppConfig {
             global_sleep_timeout: 0,
             bot_access: BotAccessConfig::default(),
             plugin_env: HashMap::new(),
+            protocols: ProtocolsConfig::default(),
         }
     }
 }
@@ -100,12 +168,23 @@ pub struct OneBotConfig {
 pub struct ReverseWSConfig {
     #[serde(default = "default_reverse_ws")]
     pub listen_addr: String,
+    /// 反向 WebSocket 的访问令牌。为空表示不校验（向后兼容）。
+    ///
+    /// OneBot v11 实现通常用三种方式之一携带：
+    /// 1. `Authorization: Bearer <token>`
+    /// 2. `?access_token=<token>` 查询参数
+    /// 3. `{"access_token": "..."}` —— 即某些实现放在 URL query 或首个上报里
+    ///
+    /// 这里接受前两种，覆盖 NapCat / LLOneBot / go-cqhttp 的常见配置。
+    #[serde(default)]
+    pub access_token: String,
 }
 
 impl Default for ReverseWSConfig {
     fn default() -> Self {
         Self {
             listen_addr: default_reverse_ws(),
+            access_token: String::new(),
         }
     }
 }
@@ -877,5 +956,62 @@ mod tests {
         assert_eq!(cfg.webui.refresh_interval, 3);
         assert_eq!(cfg.global_sleep_timeout, 42);
         assert!(cfg.plugins.contains_key("external.echo"));
+    }
+
+    #[test]
+    fn protocols_config_absent_means_onebot_only() {
+        let cfg = ProtocolsConfig::default();
+        assert!(cfg.is_empty());
+        assert!(!cfg.has_non_onebot());
+        assert!(cfg.active_protocol_names().is_empty());
+
+        // 只有 onebot 段（默认）时同样视为纯 OneBot 部署
+        let full = AppConfig::default();
+        assert!(full.protocols.is_empty());
+        assert!(!full.protocols.has_non_onebot());
+    }
+
+    #[test]
+    fn protocols_config_presence_enables_protocol() {
+        // 省略 enabled 视为启用
+        let cfg = ProtocolsConfig {
+            milky: Some(serde_json::json!({"endpoint": "http://127.0.0.1:8080"})),
+            satori: None,
+        };
+        assert!(!cfg.is_empty());
+        assert!(cfg.has_non_onebot());
+        assert_eq!(cfg.active_protocol_names(), vec!["milky"]);
+    }
+
+    #[test]
+    fn protocols_config_explicit_disable() {
+        let cfg = ProtocolsConfig {
+            milky: Some(serde_json::json!({"enabled": false, "endpoint": "http://x"})),
+            satori: Some(serde_json::json!({"enabled": true, "endpoint": "http://y"})),
+        };
+        // milky 被显式关闭，只剩 satori
+        assert!(!cfg.is_empty());
+        assert!(cfg.has_non_onebot());
+        assert_eq!(cfg.active_protocol_names(), vec!["satori"]);
+
+        let both_off = ProtocolsConfig {
+            milky: Some(serde_json::json!({"enabled": false})),
+            satori: Some(serde_json::json!({"enabled": false})),
+        };
+        assert!(!both_off.has_non_onebot());
+        assert!(both_off.active_protocol_names().is_empty());
+    }
+
+    #[test]
+    fn protocols_config_roundtrip_via_json() {
+        // 配置层用裸 Value 承载，确保任意协议扩展字段都不会丢失
+        let raw = serde_json::json!({
+            "milky": {"enabled": true, "endpoint": "http://127.0.0.1:8080", "access_token": "t", "self_id": 10001},
+            "satori": {"enabled": true, "endpoint": "http://127.0.0.1:5140", "platform": "qq", "self_id": "10001"}
+        });
+        let cfg: ProtocolsConfig = serde_json::from_value(raw.clone()).unwrap();
+        assert!(cfg.has_non_onebot());
+        let back = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(back, raw);
     }
 }
