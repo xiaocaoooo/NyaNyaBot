@@ -575,4 +575,26 @@ mod tests {
         shutdown.notify_one();
         let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
     }
+
+    /// 逃生门：`call_native` 不做 OneBot 造型，原样返回 Satori 的结构。
+    ///
+    /// 对照 `guild_response_is_shaped_at_the_call_boundary`：同一个 `guild.get`
+    /// 走 `call` 会被改写成 `{group_id, group_name, ...}`，走 `call_native`
+    /// 则保持 Satori 原样 `{id, name}`。
+    #[tokio::test]
+    async fn call_native_returns_raw_satori_shape() {
+        let endpoint =
+            fake_satori_method("guild.get", json!({"id": "20002", "name": "E2E群"})).await;
+        let adapter = SatoriAdapter::new(&settings(&endpoint, "10001"));
+
+        let data = adapter
+            .call_native(10001, "guild.get", json!({"guild_id": "20002"}))
+            .await
+            .expect("call_native");
+        assert_eq!(data["id"], json!("20002"));
+        assert_eq!(data["name"], json!("E2E群"));
+        // 造型层没有介入：不该出现 OneBot 的字段名
+        assert!(data.get("group_id").is_none());
+        assert!(data.get("group_name").is_none());
+    }
 }

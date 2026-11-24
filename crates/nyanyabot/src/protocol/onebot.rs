@@ -101,4 +101,44 @@ mod tests {
         let a = adapter();
         assert!(a.bot_ids().is_empty());
     }
+
+    #[tokio::test]
+    async fn call_fails_without_connection() {
+        let a = adapter();
+        let err = a
+            .call(0, "send_group_msg", serde_json::json!({}))
+            .await
+            .expect_err("没有协议端连接时必须报错");
+        // 消息要能被运维一眼看懂，而不是退化成空错误
+        assert!(
+            err.to_string().contains("no onebot connection"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_with_unknown_self_id_fails() {
+        let a = adapter();
+        // 指定了一个没连上来的账号：必须报错，而不是静默回落到别的 bot
+        let err = a
+            .call(10001, "send_group_msg", serde_json::json!({}))
+            .await
+            .expect_err("未知 self_id 必须报错");
+        assert!(
+            err.to_string().contains("bot not connected"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_native_propagates_connection_error() {
+        let a = adapter();
+        // call_native 只是从 call 结果里取 data，无连接时同样要报错，
+        // 不能静默返回 Value::Null（那会让插件误以为调用成功）。
+        assert!(
+            a.call_native(0, "get_group_list", serde_json::json!({}))
+                .await
+                .is_err()
+        );
+    }
 }

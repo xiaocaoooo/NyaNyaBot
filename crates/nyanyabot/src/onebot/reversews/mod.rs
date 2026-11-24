@@ -652,5 +652,57 @@ mod tests {
         // 非法转义原样保留
         assert_eq!(percent_decode("%zz"), "%zz");
         assert_eq!(percent_decode("trailing%"), "trailing%");
+        // 末尾正好是完整转义
+        assert_eq!(percent_decode("x%41"), "xA");
+        assert_eq!(percent_decode("%41"), "A");
+    }
+
+    #[test]
+    fn access_token_rejects_non_bearer_scheme() {
+        let mut headers = HeaderMap::new();
+        // Basic 认证不应被当成合法令牌
+        headers.insert(AUTHORIZATION, "Basic s3cret".parse().unwrap());
+        assert!(check_access_token("s3cret", &headers, None).is_err());
+
+        // 没有 scheme 的裸令牌同样拒绝
+        headers.insert(AUTHORIZATION, "s3cret".parse().unwrap());
+        assert!(check_access_token("s3cret", &headers, None).is_err());
+    }
+
+    #[test]
+    fn access_token_tolerates_surrounding_whitespace() {
+        let mut headers = HeaderMap::new();
+        // 部分实现会在令牌前后带空格，两侧都应 trim
+        headers.insert(AUTHORIZATION, "Bearer   s3cret  ".parse().unwrap());
+        assert!(check_access_token("  s3cret  ", &headers, None).is_ok());
+    }
+
+    #[test]
+    fn access_token_query_picks_the_matching_pair() {
+        // 同名参数先给错的、再给对的：应能命中后者
+        assert!(
+            check_access_token(
+                "s3cret",
+                &HeaderMap::new(),
+                Some("access_token=wrong&access_token=s3cret")
+            )
+            .is_ok()
+        );
+        // 只有错的就应拒绝
+        assert!(
+            check_access_token("s3cret", &HeaderMap::new(), Some("access_token=wrong")).is_err()
+        );
+    }
+
+    #[test]
+    fn access_token_ignores_unrelated_query_keys() {
+        assert!(
+            check_access_token("s3cret", &HeaderMap::new(), Some("access_token=s3cret&foo=bar"))
+                .is_ok()
+        );
+        // 键名相近但不是 access_token 不应误命中
+        assert!(
+            check_access_token("s3cret", &HeaderMap::new(), Some("access_tokens=s3cret")).is_err()
+        );
     }
 }

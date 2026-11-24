@@ -316,11 +316,27 @@ mod tests {
         fn bot_ids(&self) -> Vec<i64> {
             self.ids.clone()
         }
-        async fn call(&self, _self_id: i64, _action: &str, _params: Value) -> Result<ApiResponse> {
-            Ok(ApiResponse::default())
+        // 返回值带上协议、action 与路由路径，便于断言「请求被路由到了哪条分支」。
+        async fn call(&self, self_id: i64, action: &str, _params: Value) -> Result<ApiResponse> {
+            Ok(ApiResponse {
+                status: "ok".to_string(),
+                retcode: 0,
+                data: serde_json::json!({
+                    "via": "call",
+                    "protocol": self.kind.as_str(),
+                    "action": action,
+                    "self_id": self_id,
+                }),
+                ..Default::default()
+            })
         }
-        async fn call_native(&self, _self_id: i64, _action: &str, _params: Value) -> Result<Value> {
-            Ok(Value::Null)
+        async fn call_native(&self, self_id: i64, action: &str, _params: Value) -> Result<Value> {
+            Ok(serde_json::json!({
+                "via": "call_native",
+                "protocol": self.kind.as_str(),
+                "action": action,
+                "self_id": self_id,
+            }))
         }
         fn capabilities(&self) -> Capabilities {
             Capabilities::new(self.kind, &[])
@@ -378,5 +394,141 @@ mod tests {
             ids: vec![],
         }));
         assert_eq!(reg.resolve(0).expect("resolve").kind(), ProtocolKind::OneBot);
+    }
+
+    /// 「OneBot 没连、Milky 连了」——最贴近纯 Milky 部署的形态。
+    fn registry_with_milky() -> ProtocolRegistry {
+        let mut reg = ProtocolRegistry::new();
+        reg.register(Arc::new(FakeAdapter {
+            kind: ProtocolKind::OneBot,
+            ids: vec![],
+        }));
+        reg.register(Arc::new(FakeAdapter {
+            kind: ProtocolKind::Milky,
+            ids: vec![10001],
+        }));
+        reg
+    }
+
+    #[tokio::test]
+    async fn call_routes_to_resolved_adapter() {
+        let reg = registry_with_milky();
+        let resp = reg
+            .call(0, "send_group_msg", serde_json::json!({}))
+            .await
+            .expect("call");
+        assert_eq!(resp.status, "ok");
+        assert_eq!(resp.retcode, 0);
+        assert_eq!(resp.data["via"], "call");
+        assert_eq!(resp.data["protocol"], "milky");
+        assert_eq!(resp.data["action"], "send_group_msg");
+        // self_id 原样透传，由适配器决定具体用哪个账号
+        assert_eq!(resp.data["self_id"], 0);
+    }
+
+    #[tokio::test]
+    async fn call_native_prefix_bypasses_translation() {
+        let reg = registry_with_milky();
+        let resp = reg
+            .call(
+                0,
+                "native:milky.get_cookies",
+                serde_json::json!({"domain": "qun.qq.com"}),
+            )
+            .await
+            .expect("call");
+        // 逃生门：走 call_native，action 已剥掉前缀
+        assert_eq!(resp.data["via"], "call_native");
+        assert_eq!(resp.data["protocol"], "milky");
+        assert_eq!(resp.data["action"], "get_cookies");
+        // 外层仍统一包装成成功的 ApiResponse，插件侧无需区分
+        assert_eq!(resp.status, "ok");
+        assert_eq!(resp.retcode, 0);
+    }
+
+    #[tokio::test]
+    async fn call_native_keeps_satori_dotted_action() {
+        let mut reg = ProtocolRegistry::new();
+        reg.register(Arc::new(FakeAdapter {
+            kind: ProtocolKind::Satori,
+            ids: vec![10001],
+        }));
+        let resp = reg
+            .call(0, "native:satori.message.create", serde_json::json!({}))
+            .await
+            .expect("call");
+        // 点号命名空间必须原样保留（只在第一个 . 切分）
+        assert_eq!(resp.data["action"], "message.create");
+        assert_eq!(resp.data["protocol"], "satori");
+    }
+
+    #[tokio::test]
+    async fn call_native_unknown_protocol_errors() {
+        let reg = registry_with_milky();
+        // 未注册 satori，走 native:satori.* 必须明确报错而不是静默失败
+        assert!(
+            reg.call(0, "native:satori.message.create", serde_json::json!({}))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn call_native_rejects_foreign_self_id() {
+        let reg = registry_with_milky();
+        // Milky 只声明了 10001，指定别的账号必须报错
+        assert!(
+            reg.call(99999, "native:milky.get_cookies", serde_json::json!({}))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn call_native_by_kind_direct() {
+        let reg = registry_with_milky();
+        let data = reg
+            .call_native(ProtocolKind::Milky, 10001, "get_cookies", serde_json::json!({}))
+            .await
+            .expect("call_native");
+        assert_eq!(data["via"], "call_native");
+        assert_eq!(data["action"], "get_cookies");
+    }
+
+    #[test]
+    fn capabilities_lists_every_adapter() {
+        let reg = registry_with_milky();
+        let caps = reg.capabilities();
+        assert_eq!(caps.len(), 2);
+        assert_eq!(caps[0].protocol, ProtocolKind::OneBot);
+        assert_eq!(caps[1].protocol, ProtocolKind::Milky);
+    }
+
+    #[test]
+    fn resolve_kind_rejects_unknown_bot_or_protocol() {
+        let reg = registry_with_milky();
+        // 协议存在但 self_id 不属于它
+        assert!(reg.resolve_kind(ProtocolKind::Milky, 99999).is_err());
+        // 协议压根没注册
+        assert!(reg.resolve_kind(ProtocolKind::Satori, 0).is_err());
+        // 正常命中
+        assert_eq!(
+            reg.resolve_kind(ProtocolKind::Milky, 10001)
+                .expect("kind")
+                .kind(),
+            ProtocolKind::Milky
+        );
+    }
+
+    #[test]
+    fn registry_len_tracks_registrations() {
+        let mut reg = ProtocolRegistry::new();
+        assert_eq!(reg.len(), 0);
+        reg.register(Arc::new(FakeAdapter {
+            kind: ProtocolKind::OneBot,
+            ids: vec![],
+        }));
+        assert_eq!(reg.len(), 1);
+        assert!(!reg.is_empty());
     }
 }

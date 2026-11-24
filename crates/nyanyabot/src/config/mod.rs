@@ -1014,4 +1014,55 @@ mod tests {
         let back = serde_json::to_value(&cfg).unwrap();
         assert_eq!(back, raw);
     }
+
+    #[test]
+    fn protocols_config_satori_only() {
+        let cfg = ProtocolsConfig {
+            milky: None,
+            satori: Some(serde_json::json!({"endpoint": "http://127.0.0.1:5140"})),
+        };
+        assert!(!cfg.is_empty());
+        assert!(cfg.has_non_onebot());
+        assert_eq!(cfg.active_protocol_names(), vec!["satori"]);
+    }
+
+    #[test]
+    fn protocols_config_both_enabled_lists_in_order() {
+        let cfg = ProtocolsConfig {
+            milky: Some(serde_json::json!({"enabled": true})),
+            satori: Some(serde_json::json!({"enabled": true})),
+        };
+        // 顺序固定为 milky → satori，便于日志与断言稳定
+        assert_eq!(cfg.active_protocol_names(), vec!["milky", "satori"]);
+    }
+
+    #[test]
+    fn protocols_config_non_bool_enabled_is_treated_as_enabled() {
+        // 用户把 enabled 写成字符串时，`as_bool()` 得到 None → 视为启用。
+        // 这是刻意选择：配置段存在就应该生效，而不是静默失灵。
+        let cfg = ProtocolsConfig {
+            milky: Some(serde_json::json!({"enabled": "yes"})),
+            satori: None,
+        };
+        assert!(cfg.has_non_onebot());
+        assert_eq!(cfg.active_protocol_names(), vec!["milky"]);
+    }
+
+    #[test]
+    fn protocols_config_empty_object_is_not_enabled() {
+        // `{}` 里没有 enabled，按「存在即启用」处理
+        let cfg = ProtocolsConfig {
+            milky: Some(serde_json::json!({})),
+            satori: None,
+        };
+        assert!(cfg.has_non_onebot());
+
+        // 但 null 表示不存在
+        let none = ProtocolsConfig {
+            milky: None,
+            satori: None,
+        };
+        assert!(!none.has_non_onebot());
+        assert!(none.is_empty());
+    }
 }

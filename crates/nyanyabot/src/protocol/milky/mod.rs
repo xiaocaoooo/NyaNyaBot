@@ -274,4 +274,40 @@ mod tests {
             .expect("call");
         assert_eq!(resp.data["message_id"], json!(4321));
     }
+
+    /// 逃生门：`call_native` 不做 OneBot 造型，原样返回协议的 data。
+    #[tokio::test]
+    async fn call_native_skips_onebot_shaping() {
+        let endpoint = fake_milky(
+            "get_cookies",
+            json!({"cookies": [{"name": "uin", "value": "o123"}]}),
+        )
+        .await;
+        let adapter = MilkyAdapter::new(&MilkySettings {
+            enabled: true,
+            endpoint,
+            access_token: String::new(),
+            self_id: 10_000,
+        });
+
+        let data = adapter
+            .call_native(10_000, "get_cookies", json!({"domain": "qun.qq.com"}))
+            .await
+            .expect("call_native");
+        // 原生结构原样保留，没有被 translate/response 层改写
+        assert_eq!(data["cookies"][0]["name"], json!("uin"));
+        assert_eq!(data["cookies"][0]["value"], json!("o123"));
+    }
+
+    /// `self_id` 未配置（0）时不应声称自己持有任何账号。
+    #[test]
+    fn bot_ids_empty_when_self_id_unset() {
+        let adapter = MilkyAdapter::new(&MilkySettings {
+            enabled: true,
+            endpoint: "http://127.0.0.1:8080".to_string(),
+            access_token: String::new(),
+            self_id: 0,
+        });
+        assert!(adapter.bot_ids().is_empty());
+    }
 }
