@@ -142,8 +142,14 @@ impl ProtocolRegistry {
 
     /// 按 `self_id` 定位适配器。
     ///
-    /// - `self_id != 0`：优先找声明了该账号的适配器
-    /// - 否则：只有一个适配器时直接用它；多个时报错，要求调用方显式指定
+    /// 选择顺序：
+    /// 1. `self_id != 0` 且某适配器声明了该账号 → 直接用它；
+    /// 2. **只有一个适配器真的连上了机器人** → 用它。`self_id = 0` 的典型场景是
+    ///    调用方（如 WebUI 按 id 查资料）只关心「任意一个可用机器人」，此时不该
+    ///    让调用方去猜；纯 Milky / Satori 部署下 OneBot 侧 bot 列表恒为空，
+    ///    若不做这层消歧就会永远报「multiple protocols」；
+    /// 3. 只有一个适配器 → 用它；
+    /// 4. 其余（多适配器且都连了机器人）→ 报错，要求调用方显式指定。
     pub fn resolve(&self, self_id: i64) -> Result<Arc<dyn ProtocolAdapter>> {
         if self_id != 0
             && let Some(found) = self
@@ -153,6 +159,14 @@ impl ProtocolRegistry {
         {
             return Ok(found.clone());
         }
+
+        let mut with_bots = self.adapters.iter().filter(|a| !a.bot_ids().is_empty());
+        if let Some(only) = with_bots.next()
+            && with_bots.next().is_none()
+        {
+            return Ok(only.clone());
+        }
+
         match self.adapters.len() {
             0 => bail!("no protocol adapter registered"),
             1 => Ok(self.adapters[0].clone()),
@@ -286,5 +300,83 @@ mod tests {
         assert!(reg.is_empty());
         assert!(reg.resolve(0).is_err());
         assert!(reg.resolve_kind(ProtocolKind::OneBot, 0).is_err());
+    }
+
+    /// 测试用适配器：只关心协议种类与机器人列表。
+    struct FakeAdapter {
+        kind: ProtocolKind,
+        ids: Vec<i64>,
+    }
+
+    #[async_trait]
+    impl ProtocolAdapter for FakeAdapter {
+        fn kind(&self) -> ProtocolKind {
+            self.kind
+        }
+        fn bot_ids(&self) -> Vec<i64> {
+            self.ids.clone()
+        }
+        async fn call(&self, _self_id: i64, _action: &str, _params: Value) -> Result<ApiResponse> {
+            Ok(ApiResponse::default())
+        }
+        async fn call_native(&self, _self_id: i64, _action: &str, _params: Value) -> Result<Value> {
+            Ok(Value::Null)
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::new(self.kind, &[])
+        }
+    }
+
+    #[test]
+    fn resolve_prefers_the_only_adapter_with_bots() {
+        // 纯 Milky 部署：OneBot 没连任何机器人，只有 Milky 报了 self_id。
+        // 此时 WebUI / 插件传 self_id=0 也必须能定位到 Milky，而不是报
+        // 「multiple protocols」——这是端到端实测暴露的真实回归。
+        let mut reg = ProtocolRegistry::new();
+        reg.register(Arc::new(FakeAdapter {
+            kind: ProtocolKind::OneBot,
+            ids: vec![],
+        }));
+        reg.register(Arc::new(FakeAdapter {
+            kind: ProtocolKind::Milky,
+            ids: vec![10001],
+        }));
+
+        assert_eq!(reg.resolve(0).expect("resolve").kind(), ProtocolKind::Milky);
+        assert_eq!(
+            reg.resolve(10001).expect("resolve").kind(),
+            ProtocolKind::Milky
+        );
+    }
+
+    #[test]
+    fn resolve_errors_when_multiple_adapters_have_bots() {
+        let mut reg = ProtocolRegistry::new();
+        reg.register(Arc::new(FakeAdapter {
+            kind: ProtocolKind::OneBot,
+            ids: vec![111],
+        }));
+        reg.register(Arc::new(FakeAdapter {
+            kind: ProtocolKind::Milky,
+            ids: vec![222],
+        }));
+
+        // 两家都连了机器人，self_id=0 无法判定 → 必须报错要求显式指定
+        assert!(reg.resolve(0).is_err());
+        assert_eq!(
+            reg.resolve(111).expect("onebot").kind(),
+            ProtocolKind::OneBot
+        );
+        assert_eq!(reg.resolve(222).expect("milky").kind(), ProtocolKind::Milky);
+    }
+
+    #[test]
+    fn resolve_falls_back_to_sole_adapter_without_bots() {
+        let mut reg = ProtocolRegistry::new();
+        reg.register(Arc::new(FakeAdapter {
+            kind: ProtocolKind::OneBot,
+            ids: vec![],
+        }));
+        assert_eq!(reg.resolve(0).expect("resolve").kind(), ProtocolKind::OneBot);
     }
 }

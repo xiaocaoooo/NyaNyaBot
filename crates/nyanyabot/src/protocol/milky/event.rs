@@ -202,27 +202,30 @@ fn handle_frame(text: &str, self_id_hint: i64, sink: &EventSink) {
 
 /// 把 HTTP endpoint 转成事件流的 WS URL。
 ///
-/// `http://host:8080` → `ws://host:8080/event`，token 非空时追加
-/// `?access_token=<urlencoded>`。
+/// 明文走 `ws://`，TLS 走 `wss://`（与 HTTP 客户端的 scheme 保持一致）：
+/// - `http://host:8080`  → `ws://host:8080/event`
+/// - `https://host:443`  → `wss://host:443/event`
+///
+/// token 非空时追加 `?access_token=<urlencoded>`。
 fn event_ws_url(endpoint: &str, token: &str) -> Result<String> {
     let trimmed = endpoint.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         bail!("milky endpoint is empty");
     }
-    if trimmed.starts_with("https://") {
-        bail!(
-            "milky endpoint '{trimmed}' uses https, which this adapter does not support; \
-             configure http:// instead"
-        );
-    }
-    let Some(host) = trimmed.strip_prefix("http://") else {
-        bail!("milky endpoint '{trimmed}' must start with http://");
+
+    // scheme 决定事件流的传输层：https 必须配 wss，否则会在明文端口上握手失败。
+    let (scheme, host) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        ("wss", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        ("ws", rest)
+    } else {
+        bail!("milky endpoint '{trimmed}' must start with http:// or https://");
     };
     if host.is_empty() {
         bail!("milky endpoint '{trimmed}' has no host");
     }
 
-    let mut url = format!("ws://{host}/event");
+    let mut url = format!("{scheme}://{host}/event");
     if !token.is_empty() {
         let encoded: String = url::form_urlencoded::byte_serialize(token.as_bytes()).collect();
         url.push_str("?access_token=");
@@ -262,6 +265,22 @@ mod tests {
     }
 
     #[test]
+    fn ws_url_from_https_endpoint_uses_wss() {
+        // TLS endpoint 的事件流必须走 wss，否则会在明文端口上握手失败。
+        assert_eq!(
+            event_ws_url("https://milky.example.com", "").expect("url"),
+            "wss://milky.example.com/event"
+        );
+        assert_eq!(
+            event_ws_url("https://milky.example.com/", "t").expect("url"),
+            "wss://milky.example.com/event?access_token=t"
+        );
+        // 非 http(s) 的 scheme 仍然报错
+        assert!(event_ws_url("ftp://host", "").is_err());
+        assert!(event_ws_url("", "").is_err());
+    }
+
+    #[test]
     fn ws_url_carries_url_encoded_token() {
         let url = event_ws_url("http://127.0.0.1:8080", "a b&c").expect("url");
         assert_eq!(url, "ws://127.0.0.1:8080/event?access_token=a+b%26c");
@@ -272,10 +291,12 @@ mod tests {
     }
 
     #[test]
-    fn ws_url_rejects_https_and_junk() {
-        assert!(event_ws_url("https://127.0.0.1:8443", "").is_err());
+    fn ws_url_rejects_junk() {
+        // https 现在受支持（见 ws_url_from_https_endpoint_uses_wss）；
+        // 这里只覆盖真正非法输入。
         assert!(event_ws_url("", "").is_err());
         assert!(event_ws_url("127.0.0.1:8080", "").is_err());
         assert!(event_ws_url("http://", "").is_err());
+        assert!(event_ws_url("ftp://host", "").is_err());
     }
 }

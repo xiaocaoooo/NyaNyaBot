@@ -573,12 +573,21 @@ async fn api_info(State(state): State<Arc<WebInner>>, Query(params): Query<InfoQ
     };
 
     // `reverse_ws` 只覆盖 OneBot。纯 Milky / Satori 部署下它没有任何连接，
-    // 所以可用性判断以协议注册表为准，而不是以反向 WS 连接数为准。
+    // 所以可用性判断要看「任一协议是否真的有机器人可用」，而不能只看
+    // 「是否注册了适配器」——后者在纯 OneBot 部署下恒为真，会把 503 退化成 500。
+    //
+    // 错误消息保留历史文案，兼容既有前端与测试。
     let onebot_ids = state.reverse_ws.get_bot_ids();
-    if onebot_ids.is_empty() && state.protocols.is_empty() {
+    let any_bot_available = !onebot_ids.is_empty()
+        || state
+            .protocols
+            .adapters()
+            .iter()
+            .any(|a| !a.bot_ids().is_empty());
+    if !any_bot_available {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "no protocol backend configured"})),
+            Json(json!({"error": "onebot not connected"})),
         )
             .into_response();
     }
