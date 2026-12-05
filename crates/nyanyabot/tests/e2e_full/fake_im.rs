@@ -423,11 +423,24 @@ pub mod ev {
     use serde_json::{Value, json};
 
     pub fn group_message(self_id: i64, group_id: i64, user_id: i64, text: &str) -> Value {
+        group_message_with_seq(self_id, group_id, user_id, text, rand_id())
+    }
+
+    /// 带 real_seq 的群消息（chatlog 落库的唯一键组分之一；吞吐场景
+    /// 必须每条不同，否则被 UNIQUE(group_id, real_seq) 合并）。
+    pub fn group_message_with_seq(
+        self_id: i64,
+        group_id: i64,
+        user_id: i64,
+        text: &str,
+        real_seq: i64,
+    ) -> Value {
         json!({
             "post_type": "message",
             "message_type": "group",
             "sub_type": "normal",
             "message_id": rand_id(),
+            "real_seq": real_seq,
             "user_id": user_id,
             "group_id": group_id,
             "self_id": self_id,

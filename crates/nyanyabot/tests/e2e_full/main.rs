@@ -27,6 +27,7 @@ mod host;
 mod scenario_connect;
 mod scenario_lifecycle;
 mod scenario_messages;
+mod scenario_persist;
 mod scenario_personas;
 mod scenario_reversews;
 mod scenario_transports;
@@ -432,5 +433,21 @@ async fn scenario_message_shapes() {
     if let Err(e) = serial(scenario_messages::run()).await {
         eprintln!("\n[scenario_message_shapes] 失败：{e:#}");
         panic!("消息形态场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_persist_postgres() {
+    if let Err(e) = serial(scenario_persist::persist_pg()).await {
+        eprintln!("\n[scenario_persist_postgres] 失败：{e:#}");
+        panic!("PG 落库场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_throughput_1000() {
+    if let Err(e) = serial(scenario_persist::throughput_1000()).await {
+        eprintln!("\n[scenario_throughput_1000] 失败：{e:#}");
+        panic!("千条吞吐场景失败：{e:#}");
     }
 }
