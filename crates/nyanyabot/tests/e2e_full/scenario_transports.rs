@@ -48,12 +48,8 @@ pub async fn forward_ws() -> anyhow::Result<()> {
     // 3) 宿主作为 client 连上来 —— 等 register 记录出现
     wait_registered(&handle).await?;
 
-    // 4) 用户发消息：模拟器 server 端推事件给宿主
-    push_event_to_forward_ws(
-        sim_port,
-        ev::group_message(10001, 20001, 30001, "/echo hello fwd"),
-    )
-    .await?;
+    // 4) 用户发消息：模拟器 server 端推事件给宿主（实例级广播）
+    handle.broadcast(ev::group_message(10001, 20001, 30001, "/echo hello fwd"))?;
 
     // 5) 断言回显动作
     assert_echo_reply(&handle, 20001, "e2e: hello fwd").await?;
@@ -176,12 +172,6 @@ async fn wait_registered(handle: &ImHandle) -> anyhow::Result<()> {
     )
     .await
     .context("宿主未连上模拟器")
-}
-
-/// 向模拟器的正向 WS server 推事件（server→所有已连 client 广播语义）。
-async fn push_event_to_forward_ws(_port: u16, event: Value) -> anyhow::Result<()> {
-    // 事件经 FakeIM 内部通道广播给已连接的宿主
-    crate::fake_im::broadcast_forward_event(event).await
 }
 
 /// 断言 echo 插件的回显动作已到达模拟器（含文本前缀）。

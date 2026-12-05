@@ -24,6 +24,7 @@
 
 mod fake_im;
 mod host;
+mod scenario_connect;
 mod scenario_reversews;
 mod scenario_transports;
 
@@ -280,6 +281,33 @@ pub fn ensure_bin(name: &str) -> Result<PathBuf> {
     Ok(bin)
 }
 
+/// 外部仓库的二进制（如 nyanyabot-connect 是独立仓库）：
+/// 位置 = `CONNECT_DIR`（CI 由 workflow 提供）或宿主兄弟目录（本地布局）。
+/// **每次都跑 cargo build**：外部仓库不在宿主 workspace，宿主构建不会带动它，
+/// 旧二进制会静默跑旧逻辑（e2e 调试时踩过：日志修复不生效）。
+pub fn ensure_external_bin(repo_dir: &str, bin_name: &str) -> Result<PathBuf> {
+    let dir = std::env::var("CONNECT_DIR")
+        .ok()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root().parent().unwrap().join(repo_dir));
+    anyhow::ensure!(
+        dir.join("Cargo.toml").exists(),
+        "外部仓库不存在：{}",
+        dir.display()
+    );
+    let status = Command::new(env!("CARGO"))
+        .arg("build")
+        .current_dir(&dir)
+        .status()
+        .with_context(|| format!("cargo build in {}", dir.display()))?;
+    if !status.success() {
+        bail!("构建 {bin_name} 失败（{}）", dir.display());
+    }
+    let bin = dir.join("target").join("debug").join(bin_name);
+    anyhow::ensure!(bin.exists(), "二进制未出现在 {}", bin.display());
+    Ok(bin)
+}
+
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -332,5 +360,13 @@ async fn scenario_http_api_webhook_full_chain() {
     if let Err(e) = scenario_transports::http_api().await {
         eprintln!("\n[scenario_http_api_webhook_full_chain] 失败：{e:#}");
         panic!("HTTP API+Webhook 全链场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_connect_noise_full_chain() {
+    if let Err(e) = scenario_connect::run().await {
+        eprintln!("\n[scenario_connect_noise_full_chain] 失败：{e:#}");
+        panic!("Connect Noise 全链场景失败：{e:#}");
     }
 }

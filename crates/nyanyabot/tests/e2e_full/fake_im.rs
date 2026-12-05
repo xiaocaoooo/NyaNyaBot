@@ -53,6 +53,10 @@ pub struct ImHandle {
     /// 心跳控制：true = 主动推 lifecycle 心跳。
     pub heartbeat: Arc<std::sync::atomic::AtomicBool>,
     pub self_id: i64,
+    /// 正向 WS server 的已连 client 计数（实例级，测试并行不互相污染）。
+    pub forward_clients: Arc<std::sync::atomic::AtomicUsize>,
+    /// 正向 WS 的事件广播通道（实例级）。
+    pub forward_event_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Value>>>>,
 }
 
 impl ImHandle {
@@ -72,35 +76,34 @@ impl ImHandle {
         self.next_message_id.fetch_add(1, Ordering::SeqCst) + 1000
     }
 
-    /// 正向形态专用构造：绑定一条「已连 client」计数器与广播通道。
+    /// 正向形态专用构造：带实例级的 client 计数与广播通道
+    /// （每个 FakeIM 实例独立，多场景并行不互相污染）。
     pub fn for_forward(self_id: i64) -> Self {
         Self {
             record: Arc::new(Mutex::new(ImRecord::default())),
             next_message_id: Arc::new(AtomicI64::new(0)),
             heartbeat: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             self_id,
+            forward_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            forward_event_tx: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// 是否已有 client 连上我们的 WS server（宿主 connect 的信号）。
+    /// 是否已有 client 连上我们的 WS server（宿主/Connect connect 的信号）。
     pub fn has_ws_client(&self) -> bool {
-        FORWARD_CLIENTS.load(Ordering::SeqCst) > 0
+        self.forward_clients.load(Ordering::SeqCst) > 0
     }
-}
 
-/// 正向 WS server 的当前连接数（全局：测试进程一次只跑一个场景）。
-static FORWARD_CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static FORWARD_EVENT_TX: Mutex<Option<mpsc::UnboundedSender<Value>>> = Mutex::new(None);
-
-/// 向所有连着的宿主广播事件（server→client 推送语义）。
-pub async fn broadcast_forward_event(event: Value) -> anyhow::Result<()> {
-    let tx = FORWARD_EVENT_TX.lock().unwrap().clone();
-    let Some(tx) = tx else {
-        anyhow::bail!("没有宿主连上模拟器正向 WS");
-    };
-    tx.send(event)
-        .map_err(|e| anyhow::anyhow!("broadcast send: {e}"))?;
-    Ok(())
+    /// 向连着的宿主广播事件（server→client 推送语义，实例级通道）。
+    pub fn broadcast(&self, event: Value) -> anyhow::Result<()> {
+        let tx = self.forward_event_tx.lock().unwrap().clone();
+        let Some(tx) = tx else {
+            anyhow::bail!("没有宿主连上模拟器正向 WS");
+        };
+        tx.send(event)
+            .map_err(|e| anyhow::anyhow!("broadcast send: {e}"))?;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -207,9 +210,9 @@ async fn ws_upgrade(
 
 async fn ws_session(socket: WebSocket, handle: ImHandle) {
     let (mut sender, mut receiver) = socket.split();
-    FORWARD_CLIENTS.fetch_add(1, Ordering::SeqCst);
+    handle.forward_clients.fetch_add(1, Ordering::SeqCst);
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Value>();
-    *FORWARD_EVENT_TX.lock().unwrap() = Some(ev_tx);
+    *handle.forward_event_tx.lock().unwrap() = Some(ev_tx);
     // 心跳任务：每 30s 推 lifecycle（模拟真实 IM 的 keepalive）
     let (hb_tx, mut hb_rx) = mpsc::channel::<Value>(8);
     let hb_handle = handle.clone();
@@ -264,7 +267,7 @@ async fn ws_session(socket: WebSocket, handle: ImHandle) {
             }
         }
     }
-    FORWARD_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+    handle.forward_clients.fetch_sub(1, Ordering::SeqCst);
 }
 
 // ---------------------------------------------------------------------------
@@ -359,6 +362,8 @@ impl ReverseWsClient {
             next_message_id: Arc::new(AtomicI64::new(0)),
             heartbeat: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             self_id,
+            forward_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            forward_event_tx: Arc::new(Mutex::new(None)),
         };
         let (inbox_tx, inbox) = mpsc::channel(64);
         Ok(Self {
