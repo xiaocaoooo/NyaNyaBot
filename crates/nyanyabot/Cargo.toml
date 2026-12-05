@@ -11,6 +11,10 @@ path = "src/main.rs"
 
 [dependencies]
 nyanyabot-proto = { workspace = true }
+# Connect 协议的消息层与 Noise 加密层由客户端桥与宿主共用。
+# 放在 Connect 仓库而不是本仓库，是为了让「协议定义」只有一个真源：
+# 两侧各自复制一份迟早会漂移。
+nyanyabot-connect = { path = "../../../NyaNyaBotConnect" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
@@ -26,6 +30,7 @@ hex = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
+hyper-rustls = { workspace = true }
 hyper-util = { workspace = true }
 mime_guess = { workspace = true }
 parking_lot = { workspace = true }

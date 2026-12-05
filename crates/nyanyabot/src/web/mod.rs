@@ -26,6 +26,7 @@ use crate::config::{
     Store, apply_config_patch, normalize_string_map, string_maps_equal, validate_env_key,
 };
 use crate::onebot::reversews::Server as ReverseWsServer;
+use crate::protocol::ProtocolRegistry;
 use crate::plugin::Manager;
 use crate::pluginhost::PluginHost;
 use crate::stats::Stats;
@@ -51,6 +52,9 @@ pub(super) struct WebInner {
     pub(super) stats: Arc<Stats>,
     pub(super) host: Arc<PluginHost>,
     pub(super) reverse_ws: Arc<ReverseWsServer>,
+    /// 多协议注册表。`reverse_ws` 只覆盖 OneBot；纯 Milky / Satori 部署下它没有
+    /// 任何连接，因此凡是"要调协议 API"的地方都必须走这里。
+    pub(super) protocols: Arc<ProtocolRegistry>,
     pub(super) trigger: Arc<TriggerRecorder>,
     pub(super) chatlog: Option<Arc<ChatRecorder>>,
     pub(super) sessions: Mutex<HashMap<String, Instant>>,
@@ -58,12 +62,15 @@ pub(super) struct WebInner {
 }
 
 impl WebServer {
+    // 构造器：依赖项多且都必需，拆成 builder 反而让调用点更啰嗦。
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: Arc<Store>,
         pm: Arc<Manager>,
         stats: Arc<Stats>,
         host: Arc<PluginHost>,
         reverse_ws: Arc<ReverseWsServer>,
+        protocols: Arc<ProtocolRegistry>,
         trigger: Arc<TriggerRecorder>,
         chatlog: Option<Arc<ChatRecorder>>,
     ) -> Arc<Self> {
@@ -74,6 +81,7 @@ impl WebServer {
                 stats,
                 host,
                 reverse_ws,
+                protocols,
                 trigger,
                 chatlog,
                 sessions: Mutex::new(HashMap::new()),
@@ -408,18 +416,22 @@ async fn api_stats(State(state): State<Arc<WebInner>>) -> impl IntoResponse {
 }
 
 async fn api_bots(State(state): State<Arc<WebInner>>) -> impl IntoResponse {
-    let bots_raw = state.reverse_ws.get_bots();
+    // 聚合所有协议适配器的 bot，而不是只查反向 WS 的连接表：
+    // 纯 Milky / Satori / Connect 部署下反向 WS 没有任何连接，
+    // 旧实现会让面板显示「0 个机器人」，即使协议其实已连上。
+    let bot_views = state.protocols.all_bots();
     let mut total_groups = 0usize;
-    let bots: Vec<Value> = bots_raw
+    let bots: Vec<Value> = bot_views
         .into_iter()
         .map(|b| {
             total_groups += b.group_count;
             json!({
                 "self_id": b.self_id,
+                "protocol": b.protocol.as_str(),
                 "nickname": b.nickname,
-                "online": true,
+                "online": b.online,
                 "remote_addr": b.remote_addr,
-                "connected_at": b.connected_at.to_rfc3339(),
+                "connected_at": b.connected_at,
                 "group_count": b.group_count,
                 "groups": b.groups,
             })
@@ -564,8 +576,19 @@ async fn api_info(State(state): State<Arc<WebInner>>, Query(params): Query<InfoQ
         }
     };
 
-    let bot_ids = state.reverse_ws.get_bot_ids();
-    if bot_ids.is_empty() {
+    // `reverse_ws` 只覆盖 OneBot。纯 Milky / Satori 部署下它没有任何连接，
+    // 所以可用性判断要看「任一协议是否真的有机器人可用」，而不能只看
+    // 「是否注册了适配器」——后者在纯 OneBot 部署下恒为真，会把 503 退化成 500。
+    //
+    // 错误消息保留历史文案，兼容既有前端与测试。
+    let onebot_ids = state.reverse_ws.get_bot_ids();
+    let any_bot_available = !onebot_ids.is_empty()
+        || state
+            .protocols
+            .adapters()
+            .iter()
+            .any(|a| !a.bot_ids().is_empty());
+    if !any_bot_available {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": "onebot not connected"})),
@@ -573,7 +596,7 @@ async fn api_info(State(state): State<Arc<WebInner>>, Query(params): Query<InfoQ
             .into_response();
     }
 
-    let mut selected = bot_ids[0];
+    let mut selected = onebot_ids.first().copied().unwrap_or(0);
     if let Some(self_id) = params.self_id {
         selected = self_id;
     } else if type_str == "group" {
@@ -585,11 +608,7 @@ async fn api_info(State(state): State<Arc<WebInner>>, Query(params): Query<InfoQ
         }
     }
 
-    let resp = match state
-        .reverse_ws
-        .call_with_bot(selected, action, call_params)
-        .await
-    {
+    let resp = match state.protocols.call(selected, action, call_params).await {
         Ok(r) => r,
         Err(err) => {
             return (

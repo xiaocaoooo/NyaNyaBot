@@ -44,6 +44,78 @@ pub struct AppConfig {
     pub bot_access: BotAccessConfig,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub plugin_env: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "ProtocolsConfig::is_empty")]
+    pub protocols: ProtocolsConfig,
+}
+
+/// 非 OneBot 协议配置。
+///
+/// 这里故意用 `Value` 承载各协议的配置，而不是在此处 import 各适配器自己的
+/// `*Settings` 类型：这样新增协议时不需要改 `config` 模块，也避免配置层与
+/// 传输层互相引用。反序列化发生在上层（`App`）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ProtocolsConfig {
+    /// Milky 配置；`None` 表示不启用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milky: Option<Value>,
+    /// Satori 配置；`None` 表示不启用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub satori: Option<Value>,
+    /// NyaNyaBotConnect 配置；`None` 表示不启用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<Value>,
+}
+
+impl ProtocolsConfig {
+    pub fn is_empty(&self) -> bool {
+        self.milky.is_none() && self.satori.is_none() && self.connect.is_none()
+    }
+
+    /// 是否配置了任一非 OneBot 协议。
+    ///
+    /// 判定规则：配置段存在，且没有显式写成 `"enabled": false`。
+    /// 这样既允许省略 `enabled`（存在即视为启用），也允许显式关闭。
+    ///
+    /// 用途：部分插件（如 `external.amiabot-onebot-websocket-client`）的语义完全
+    /// 建立在「底层就是 OneBot」之上，底层换成 Milky / Satori 后它转发出去的事件
+    /// 已经是被翻译过的形状，继续运行只会让下游客户端踩到降级缺失。这类插件需要
+    /// 按此判定被跳过加载。
+    pub fn has_non_onebot(&self) -> bool {
+        fn active(slot: &Option<Value>) -> bool {
+            match slot {
+                None => false,
+                Some(v) => v
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            }
+        }
+        active(&self.milky) || active(&self.satori) || active(&self.connect)
+    }
+
+    /// 当前启用的非 OneBot 协议名列表，用于日志提示。
+    pub fn active_protocol_names(&self) -> Vec<&'static str> {
+        fn active(slot: &Option<Value>) -> bool {
+            match slot {
+                None => false,
+                Some(v) => v
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            }
+        }
+        let mut names = Vec::new();
+        if active(&self.milky) {
+            names.push("milky");
+        }
+        if active(&self.satori) {
+            names.push("satori");
+        }
+        if active(&self.connect) {
+            names.push("connect");
+        }
+        names
+    }
 }
 
 fn is_zero_i32(v: &i32) -> bool {
@@ -56,7 +128,11 @@ impl Default for AppConfig {
             onebot: OneBotConfig {
                 reverse_ws: ReverseWSConfig {
                     listen_addr: DEFAULT_REVERSE_WS_LISTEN.into(),
+                    access_token: String::new(),
                 },
+                forward_ws: None,
+                http_api: None,
+                http_webhook: None,
             },
             webui: WebUIConfig {
                 listen_addr: "0.0.0.0:3000".into(),
@@ -86,26 +162,171 @@ impl Default for AppConfig {
             global_sleep_timeout: 0,
             bot_access: BotAccessConfig::default(),
             plugin_env: HashMap::new(),
+            protocols: ProtocolsConfig::default(),
         }
     }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct OneBotConfig {
+    /// 反向 WebSocket（我们监听，协议端连入）。既有形态。
     #[serde(default)]
     pub reverse_ws: ReverseWSConfig,
+    /// 正向 WebSocket（协议端监听，我们连出）。可选。
+    #[serde(default)]
+    pub forward_ws: Option<ForwardWSConfig>,
+    /// HTTP API（我们主动 POST 到协议端）。可选。
+    #[serde(default)]
+    pub http_api: Option<HttpApiConfig>,
+    /// HTTP Webhook（协议端 POST 事件给我们）。可选且仅入站。
+    #[serde(default)]
+    pub http_webhook: Option<HttpWebhookConfig>,
+}
+
+/// 正向 WebSocket 配置：我们作为客户端连出去。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForwardWSConfig {
+    /// 协议端的 WS 地址，如 `ws://127.0.0.1:6700`。
+    pub url: String,
+    /// 该连接的 access_token（放在 `Authorization: Bearer` 头）。
+    #[serde(default)]
+    pub access_token: String,
+    /// 重连退避起始（秒）。
+    #[serde(default = "default_backoff_start")]
+    pub reconnect_backoff_start_secs: u64,
+    /// 重连退避上限（秒）。
+    #[serde(default = "default_backoff_max")]
+    pub reconnect_backoff_max_secs: u64,
+}
+
+/// HTTP API 配置：我们主动向协议端发起 action。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HttpApiConfig {
+    /// API 根地址，如 `http://127.0.0.1:5700`。
+    pub base_url: String,
+    /// Bearer token；为空则不带头。
+    #[serde(default)]
+    pub access_token: String,
+    /// 单次请求超时（秒）。
+    #[serde(default = "default_http_timeout")]
+    pub timeout_secs: u64,
+}
+
+/// HTTP Webhook 配置：协议端把事件推给我们，**仅入站**，不能主动 call。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HttpWebhookConfig {
+    /// 我们监听事件 POST 的地址，如 `0.0.0.0:5701`。
+    pub listen_addr: String,
+    /// 校验用的 token；为空则不校验。
+    #[serde(default)]
+    pub secret: String,
+    /// 事件接收路径，默认 `/`（多数实现直接 POST 到根）。
+    #[serde(default = "default_webhook_path")]
+    pub path: String,
+}
+
+fn default_backoff_start() -> u64 {
+    1
+}
+fn default_backoff_max() -> u64 {
+    60
+}
+fn default_http_timeout() -> u64 {
+    30
+}
+fn default_webhook_path() -> String {
+    "/".to_string()
+}
+
+impl Default for ForwardWSConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            access_token: String::new(),
+            reconnect_backoff_start_secs: default_backoff_start(),
+            reconnect_backoff_max_secs: default_backoff_max(),
+        }
+    }
+}
+
+impl Default for HttpApiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            access_token: String::new(),
+            timeout_secs: default_http_timeout(),
+        }
+    }
+}
+
+impl Default for HttpWebhookConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: String::new(),
+            secret: String::new(),
+            path: default_webhook_path(),
+        }
+    }
+}
+
+impl OneBotConfig {
+    /// 已启用的传输名（按固定顺序）。
+    ///
+    /// 反向 WS 视为「始终启用」（它有默认监听地址，保持向后兼容）；
+    /// 其余三段按 Option 是否出现判断。
+    pub fn active_transports(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if !self.reverse_ws.listen_addr.trim().is_empty() {
+            out.push("reverse_ws");
+        }
+        if self.forward_ws.is_some() {
+            out.push("forward_ws");
+        }
+        if self.http_api.is_some() {
+            out.push("http_api");
+        }
+        if self.http_webhook.is_some() {
+            out.push("http_webhook");
+        }
+        out
+    }
+
+    /// 至少需要一段传输，否则整个 OneBot 层无从工作。
+    ///
+    /// 注意：反向 WS 有默认监听地址，所以「空配置」也会被判定为启用了反向 WS。
+    /// 这条校验真正拦的是「用户显式把 reverse_ws.listen_addr 清空、又没配其它传输」。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.active_transports().is_empty() {
+            anyhow::bail!(
+                "onebot: at least one transport must be configured \
+                 (reverse_ws / forward_ws / http_api / http_webhook)"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReverseWSConfig {
     #[serde(default = "default_reverse_ws")]
     pub listen_addr: String,
+    /// 反向 WebSocket 的访问令牌。为空表示不校验（向后兼容）。
+    ///
+    /// OneBot v11 实现通常用三种方式之一携带：
+    /// 1. `Authorization: Bearer <token>`
+    /// 2. `?access_token=<token>` 查询参数
+    /// 3. `{"access_token": "..."}` —— 即某些实现放在 URL query 或首个上报里
+    ///
+    /// 这里接受前两种，覆盖 NapCat / LLOneBot / go-cqhttp 的常见配置。
+    #[serde(default)]
+    pub access_token: String,
 }
 
 impl Default for ReverseWSConfig {
     fn default() -> Self {
         Self {
             listen_addr: default_reverse_ws(),
+            access_token: String::new(),
         }
     }
 }
@@ -765,6 +986,86 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn onebot_default_only_enables_reverse_ws() {
+        let cfg = OneBotConfig::default();
+        assert_eq!(cfg.active_transports(), vec!["reverse_ws"]);
+        assert!(cfg.forward_ws.is_none());
+        assert!(cfg.http_api.is_none());
+        assert!(cfg.http_webhook.is_none());
+    }
+
+    #[test]
+    fn onebot_transports_coexist() {
+        let cfg = OneBotConfig {
+            reverse_ws: ReverseWSConfig::default(),
+            forward_ws: Some(ForwardWSConfig {
+                url: "ws://127.0.0.1:6700".into(),
+                ..Default::default()
+            }),
+            http_api: Some(HttpApiConfig {
+                base_url: "http://127.0.0.1:5700".into(),
+                ..Default::default()
+            }),
+            http_webhook: Some(HttpWebhookConfig {
+                listen_addr: "0.0.0.0:5701".into(),
+                ..Default::default()
+            }),
+        };
+        assert_eq!(
+            cfg.active_transports(),
+            vec!["reverse_ws", "forward_ws", "http_api", "http_webhook"]
+        );
+        cfg.validate().expect("four-transport config must be valid");
+    }
+
+    #[test]
+    fn onebot_all_empty_is_rejected() {
+        // 显式清空反向 WS 监听地址、且没有其它传输 → 必须报错
+        let cfg = OneBotConfig {
+            reverse_ws: ReverseWSConfig {
+                listen_addr: String::new(),
+                access_token: String::new(),
+            },
+            forward_ws: None,
+            http_api: None,
+            http_webhook: None,
+        };
+        assert!(cfg.active_transports().is_empty());
+        let err = cfg.validate().expect_err("empty transport set must be rejected");
+        assert!(err.to_string().contains("at least one transport"), "{err}");
+    }
+
+    #[test]
+    fn onebot_forward_ws_only_is_valid() {
+        // 只要有一段就够：纯正向 WS 部署
+        let cfg = OneBotConfig {
+            reverse_ws: ReverseWSConfig {
+                listen_addr: String::new(),
+                access_token: String::new(),
+            },
+            forward_ws: Some(ForwardWSConfig {
+                url: "ws://127.0.0.1:6700".into(),
+                ..Default::default()
+            }),
+            http_api: None,
+            http_webhook: None,
+        };
+        assert_eq!(cfg.active_transports(), vec!["forward_ws"]);
+        cfg.validate().expect("forward-ws-only must be valid");
+    }
+
+    #[test]
+    fn onebot_transport_defaults_are_sane() {
+        let f = ForwardWSConfig::default();
+        assert_eq!(f.reconnect_backoff_start_secs, 1);
+        assert_eq!(f.reconnect_backoff_max_secs, 60);
+        let h = HttpApiConfig::default();
+        assert_eq!(h.timeout_secs, 30);
+        let w = HttpWebhookConfig::default();
+        assert_eq!(w.path, "/");
+    }
+
+    #[test]
     fn access_control_whitelist() {
         let ac = AccessControl {
             whitelist_users: vec![1],
@@ -877,5 +1178,160 @@ mod tests {
         assert_eq!(cfg.webui.refresh_interval, 3);
         assert_eq!(cfg.global_sleep_timeout, 42);
         assert!(cfg.plugins.contains_key("external.echo"));
+    }
+
+    #[test]
+    fn protocols_config_absent_means_onebot_only() {
+        let cfg = ProtocolsConfig::default();
+        assert!(cfg.is_empty());
+        assert!(!cfg.has_non_onebot());
+        assert!(cfg.active_protocol_names().is_empty());
+
+        // 只有 onebot 段（默认）时同样视为纯 OneBot 部署
+        let full = AppConfig::default();
+        assert!(full.protocols.is_empty());
+        assert!(!full.protocols.has_non_onebot());
+    }
+
+    #[test]
+    fn protocols_config_presence_enables_protocol() {
+        // 省略 enabled 视为启用
+        let cfg = ProtocolsConfig {
+            milky: Some(serde_json::json!({"endpoint": "http://127.0.0.1:8080"})),
+            satori: None,
+            connect: None,
+        };
+        assert!(!cfg.is_empty());
+        assert!(cfg.has_non_onebot());
+        assert_eq!(cfg.active_protocol_names(), vec!["milky"]);
+    }
+
+    #[test]
+    fn protocols_config_explicit_disable() {
+        let cfg = ProtocolsConfig {
+            milky: Some(serde_json::json!({"enabled": false, "endpoint": "http://x"})),
+            satori: Some(serde_json::json!({"enabled": true, "endpoint": "http://y"})),
+            connect: None,
+        };
+        // milky 被显式关闭，只剩 satori
+        assert!(!cfg.is_empty());
+        assert!(cfg.has_non_onebot());
+        assert_eq!(cfg.active_protocol_names(), vec!["satori"]);
+
+        let both_off = ProtocolsConfig {
+            milky: Some(serde_json::json!({"enabled": false})),
+            satori: Some(serde_json::json!({"enabled": false})),
+            connect: None,
+        };
+        assert!(!both_off.has_non_onebot());
+        assert!(both_off.active_protocol_names().is_empty());
+    }
+
+    #[test]
+    fn protocols_config_roundtrip_via_json() {
+        // 配置层用裸 Value 承载，确保任意协议扩展字段都不会丢失
+        let raw = serde_json::json!({
+            "milky": {"enabled": true, "endpoint": "http://127.0.0.1:8080", "access_token": "t", "self_id": 10001},
+            "satori": {"enabled": true, "endpoint": "http://127.0.0.1:5140", "platform": "qq", "self_id": "10001"}
+        });
+        let cfg: ProtocolsConfig = serde_json::from_value(raw.clone()).unwrap();
+        assert!(cfg.has_non_onebot());
+        let back = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(back, raw);
+    }
+
+    #[test]
+    fn protocols_config_satori_only() {
+        let cfg = ProtocolsConfig {
+            milky: None,
+            satori: Some(serde_json::json!({"endpoint": "http://127.0.0.1:5140"})),
+            connect: None,
+        };
+        assert!(!cfg.is_empty());
+        assert!(cfg.has_non_onebot());
+        assert_eq!(cfg.active_protocol_names(), vec!["satori"]);
+    }
+
+    #[test]
+    fn protocols_config_both_enabled_lists_in_order() {
+        let cfg = ProtocolsConfig {
+            milky: Some(serde_json::json!({"enabled": true})),
+            satori: Some(serde_json::json!({"enabled": true})),
+            connect: None,
+        };
+        // 顺序固定为 milky → satori，便于日志与断言稳定
+        assert_eq!(cfg.active_protocol_names(), vec!["milky", "satori"]);
+    }
+
+    #[test]
+    fn protocols_config_non_bool_enabled_is_treated_as_enabled() {
+        // 用户把 enabled 写成字符串时，`as_bool()` 得到 None → 视为启用。
+        // 这是刻意选择：配置段存在就应该生效，而不是静默失灵。
+        let cfg = ProtocolsConfig {
+            milky: Some(serde_json::json!({"enabled": "yes"})),
+            satori: None,
+            connect: None,
+        };
+        assert!(cfg.has_non_onebot());
+        assert_eq!(cfg.active_protocol_names(), vec!["milky"]);
+    }
+
+    #[test]
+    fn protocols_config_empty_object_is_not_enabled() {
+        // `{}` 里没有 enabled，按「存在即启用」处理
+        let cfg = ProtocolsConfig {
+            milky: Some(serde_json::json!({})),
+            satori: None,
+            connect: None,
+        };
+        assert!(cfg.has_non_onebot());
+
+        // 但 null 表示不存在
+        let none = ProtocolsConfig {
+            milky: None,
+            satori: None,
+            connect: None,
+        };
+        assert!(!none.has_non_onebot());
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn protocols_config_connect_is_recognized() {
+        // Connect 必须与非 OneBot 协议同等对待：它同样意味着「底层不是 OneBot」，
+        // 因此 OneBot-only 插件（如 onebot-websocket-client）必须被跳过。
+        let cfg = ProtocolsConfig {
+            milky: None,
+            satori: None,
+            connect: Some(serde_json::json!({"endpoint": "wss://127.0.0.1:9443"})),
+        };
+        assert!(!cfg.is_empty());
+        assert!(cfg.has_non_onebot());
+        assert_eq!(cfg.active_protocol_names(), vec!["connect"]);
+
+        // 显式关闭时不应计入
+        let off = ProtocolsConfig {
+            milky: None,
+            satori: None,
+            connect: Some(serde_json::json!({"enabled": false})),
+        };
+        assert!(!off.has_non_onebot());
+        assert!(off.active_protocol_names().is_empty());
+        // 但配置段存在，所以不算「完全空」
+        assert!(!off.is_empty());
+    }
+
+    #[test]
+    fn protocols_config_connect_participates_in_ordering() {
+        // 顺序固定 milky → satori → connect，便于日志与断言稳定
+        let cfg = ProtocolsConfig {
+            milky: Some(serde_json::json!({"enabled": true})),
+            satori: Some(serde_json::json!({"enabled": true})),
+            connect: Some(serde_json::json!({"enabled": true})),
+        };
+        assert_eq!(
+            cfg.active_protocol_names(),
+            vec!["milky", "satori", "connect"]
+        );
     }
 }

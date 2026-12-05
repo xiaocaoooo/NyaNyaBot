@@ -31,8 +31,9 @@ futures-util = "0.3"
 hex = "0.4"
 http = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
+hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "client-legacy"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "webpki-roots", "ring"] }
 mime_guess = "2"
 rand = "0.9"
 regex = "1"

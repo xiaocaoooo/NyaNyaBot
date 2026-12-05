@@ -78,6 +78,11 @@ impl Stats {
         self.filtered_self.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// 历史指标：过去用于统计"非群聊消息被命令监听过滤"的数量。
+    ///
+    /// 命令监听现已放开到私聊与临时会话，因此该计数不再递增；仅为兼容 WebUI 与
+    /// 旧版快照结构而保留（恒为 0）。
+    #[allow(dead_code)]
     pub fn inc_filtered_non_group(&self) {
         self.filtered_non_group.fetch_add(1, Ordering::Relaxed);
     }

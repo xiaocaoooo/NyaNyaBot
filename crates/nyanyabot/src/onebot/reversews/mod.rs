@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{RawQuery, State};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex as SyncMutex, RwLock};
@@ -21,8 +22,6 @@ use uuid::Uuid;
 use crate::config::Store;
 use crate::onebot::ob11::{ApiRequest, ApiResponse};
 use crate::stats::Stats;
-
-pub type EventHandler = Arc<dyn Fn(Value) + Send + Sync>;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Group {
@@ -89,9 +88,8 @@ impl Session {
 pub struct Server {
     store: Arc<Store>,
     stats: Arc<Stats>,
-    handler: Arc<RwLock<Option<EventHandler>>>,
+    handler: Arc<RwLock<Option<crate::protocol::EventSink>>>,
     sessions: Arc<RwLock<HashMap<i64, Arc<Session>>>>,
-    default_bot: Arc<RwLock<Option<i64>>>,
     shutdown: Arc<tokio::sync::Notify>,
 }
 
@@ -102,7 +100,6 @@ impl Server {
             stats,
             handler: Arc::new(RwLock::new(None)),
             sessions: Arc::new(RwLock::new(HashMap::new())),
-            default_bot: Arc::new(RwLock::new(None)),
             shutdown: Arc::new(tokio::sync::Notify::new()),
         })
     }
@@ -202,9 +199,106 @@ async fn ws_upgrade(
     ws: WebSocketUpgrade,
     State(server): State<Arc<Server>>,
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<SocketAddr>,
-) -> impl IntoResponse {
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
     let remote = addr.to_string();
+    let expected = server.store.get().onebot.reverse_ws.access_token;
+
+    if let Err(reason) = check_access_token(&expected, &headers, raw_query.as_deref()) {
+        warn!(%remote, reason = %reason, "onebot reverse ws handshake rejected");
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+
     ws.on_upgrade(move |socket| handle_socket(server, socket, remote))
+}
+
+/// 校验反向 WS 握手的访问令牌。
+///
+/// 语义：
+/// - 期望值为空 → 不校验。这是为了不破坏现有部署（老配置里没有这个字段）。
+/// - 否则接受两种携带方式，覆盖 NapCat / LLOneBot / go-cqhttp 的常见写法：
+///   1. `Authorization: Bearer <token>`
+///   2. `?access_token=<token>`（会先做百分号解码）
+///
+/// 比较使用常量时间实现，避免通过响应时间侧信道爆破令牌。
+fn check_access_token(
+    expected: &str,
+    headers: &HeaderMap,
+    raw_query: Option<&str>,
+) -> Result<(), String> {
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return Ok(());
+    }
+
+    if let Some(value) = headers.get(AUTHORIZATION)
+        && let Ok(text) = value.to_str()
+        && let Some((scheme, token)) = text.split_once(' ')
+        && scheme.eq_ignore_ascii_case("bearer")
+        && constant_time_eq(token.trim(), expected)
+    {
+        return Ok(());
+    }
+
+    if let Some(query) = raw_query {
+        for pair in query.split('&') {
+            let (key, value) = match pair.split_once('=') {
+                Some(kv) => kv,
+                None => continue,
+            };
+            if key == "access_token" && constant_time_eq(&percent_decode(value), expected) {
+                return Ok(());
+            }
+        }
+    }
+
+    Err("access token missing or mismatched".to_string())
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// 最小百分号解码，只处理 `%XX` 与 `+`，足够覆盖查询参数里的令牌。
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push(hi * 16 + lo);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 async fn handle_socket(server: Arc<Server>, socket: WebSocket, remote: String) {
@@ -378,12 +472,6 @@ async fn handle_socket(server: Arc<Server>, socket: WebSocket, remote: String) {
         );
         old.close("replaced by new connection");
     }
-    {
-        let mut def = server.default_bot.write();
-        if def.is_none() {
-            *def = Some(user_id);
-        }
-    }
     info!(self_id = user_id, %nickname, "bot identified");
 
     let _ = reader.await;
@@ -399,12 +487,6 @@ async fn handle_socket(server: Arc<Server>, socket: WebSocket, remote: String) {
             .unwrap_or(false);
         if should_remove {
             map.remove(&user_id);
-        }
-    }
-    {
-        let mut def = server.default_bot.write();
-        if *def == Some(user_id) && server.sessions.read().get(&user_id).is_none() {
-            *def = server.sessions.read().keys().next().copied();
         }
     }
     info!(self_id = user_id, "bot disconnected");
@@ -504,5 +586,107 @@ mod tests {
         let ev = ensure_self_id(json!({"self_id": 1, "post_type": "message"}), 99);
         assert_eq!(ev["self_id"], 99);
         assert_eq!(ev["post_type"], "message");
+    }
+
+    #[test]
+    fn access_token_empty_disables_check() {
+        let headers = HeaderMap::new();
+        assert!(check_access_token("", &headers, None).is_ok());
+        assert!(check_access_token("   ", &headers, None).is_ok());
+    }
+
+    #[test]
+    fn access_token_via_bearer_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, "Bearer s3cret".parse().unwrap());
+        assert!(check_access_token("s3cret", &headers, None).is_ok());
+        // scheme 大小写不敏感
+        headers.insert(AUTHORIZATION, "bearer s3cret".parse().unwrap());
+        assert!(check_access_token("s3cret", &headers, None).is_ok());
+        // 错误令牌
+        headers.insert(AUTHORIZATION, "Bearer wrong".parse().unwrap());
+        assert!(check_access_token("s3cret", &headers, None).is_err());
+    }
+
+    #[test]
+    fn access_token_via_query_param() {
+        // 直接命中
+        assert!(check_access_token("s3cret", &HeaderMap::new(), Some("access_token=s3cret")).is_ok());
+        // 与其他参数混排
+        assert!(
+            check_access_token("s3cret", &HeaderMap::new(), Some("foo=1&access_token=s3cret"))
+                .is_ok()
+        );
+        // 百分号编码
+        assert!(
+            check_access_token("a b", &HeaderMap::new(), Some("access_token=a%20b")).is_ok()
+        );
+        // 错误令牌
+        assert!(check_access_token("s3cret", &HeaderMap::new(), Some("access_token=nope")).is_err());
+        // 完全没有凭据
+        assert!(check_access_token("s3cret", &HeaderMap::new(), None).is_err());
+    }
+
+    #[test]
+    fn percent_decode_basics() {
+        assert_eq!(percent_decode("plain"), "plain");
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("a+b"), "a b");
+        assert_eq!(percent_decode("%E4%B8%AD"), "中");
+        // 非法转义原样保留
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("trailing%"), "trailing%");
+        // 末尾正好是完整转义
+        assert_eq!(percent_decode("x%41"), "xA");
+        assert_eq!(percent_decode("%41"), "A");
+    }
+
+    #[test]
+    fn access_token_rejects_non_bearer_scheme() {
+        let mut headers = HeaderMap::new();
+        // Basic 认证不应被当成合法令牌
+        headers.insert(AUTHORIZATION, "Basic s3cret".parse().unwrap());
+        assert!(check_access_token("s3cret", &headers, None).is_err());
+
+        // 没有 scheme 的裸令牌同样拒绝
+        headers.insert(AUTHORIZATION, "s3cret".parse().unwrap());
+        assert!(check_access_token("s3cret", &headers, None).is_err());
+    }
+
+    #[test]
+    fn access_token_tolerates_surrounding_whitespace() {
+        let mut headers = HeaderMap::new();
+        // 部分实现会在令牌前后带空格，两侧都应 trim
+        headers.insert(AUTHORIZATION, "Bearer   s3cret  ".parse().unwrap());
+        assert!(check_access_token("  s3cret  ", &headers, None).is_ok());
+    }
+
+    #[test]
+    fn access_token_query_picks_the_matching_pair() {
+        // 同名参数先给错的、再给对的：应能命中后者
+        assert!(
+            check_access_token(
+                "s3cret",
+                &HeaderMap::new(),
+                Some("access_token=wrong&access_token=s3cret")
+            )
+            .is_ok()
+        );
+        // 只有错的就应拒绝
+        assert!(
+            check_access_token("s3cret", &HeaderMap::new(), Some("access_token=wrong")).is_err()
+        );
+    }
+
+    #[test]
+    fn access_token_ignores_unrelated_query_keys() {
+        assert!(
+            check_access_token("s3cret", &HeaderMap::new(), Some("access_token=s3cret&foo=bar"))
+                .is_ok()
+        );
+        // 键名相近但不是 access_token 不应误命中
+        assert!(
+            check_access_token("s3cret", &HeaderMap::new(), Some("access_tokens=s3cret")).is_err()
+        );
     }
 }
