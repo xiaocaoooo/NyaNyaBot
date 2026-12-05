@@ -33,7 +33,7 @@ pub async fn run() -> anyhow::Result<()> {
     if result.is_err() {
         host.proc.dump_tail(40);
     }
-    let _ = (&mut host.proc).stop().await;
+    let _ = host.proc.stop().await;
     result
 }
 

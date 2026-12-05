@@ -222,6 +222,12 @@ pub struct ProcSet {
     pub procs: Mutex<Vec<ManagedProc>>,
 }
 
+impl Default for ProcSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProcSet {
     pub fn new() -> Self {
         Self {
