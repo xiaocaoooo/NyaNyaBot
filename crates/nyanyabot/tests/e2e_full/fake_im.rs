@@ -76,6 +76,18 @@ impl ImHandle {
         self.next_message_id.fetch_add(1, Ordering::SeqCst) + 1000
     }
 
+    /// 反向形态构造（FakeIM 作为 client 连宿主）：无 forward 计数/广播态。
+    pub fn for_reverse(self_id: i64) -> Self {
+        Self {
+            record: Arc::new(Mutex::new(ImRecord::default())),
+            next_message_id: Arc::new(AtomicI64::new(0)),
+            heartbeat: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            self_id,
+            forward_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            forward_event_tx: Arc::new(Mutex::new(None)),
+        }
+    }
+
     /// 正向形态专用构造：带实例级的 client 计数与广播通道
     /// （每个 FakeIM 实例独立，多场景并行不互相污染）。
     pub fn for_forward(self_id: i64) -> Self {

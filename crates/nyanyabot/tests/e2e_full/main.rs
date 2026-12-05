@@ -25,10 +25,24 @@
 mod fake_im;
 mod host;
 mod scenario_connect;
+mod scenario_lifecycle;
 mod scenario_reversews;
 mod scenario_transports;
 
 pub use host::HostProc;
+
+/// e2e 场景全局串行锁。每个场景要拉起真实宿主 + 插件子进程（生产形态），
+/// 并行会互相抢端口探测与 CPU；用户已确认 CI 速度不敏感，稳定优先。
+static E2E_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 串行化执行一个场景（panic/Err 全路径都保证锁释放）。
+pub async fn serial<F, T>(f: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let _guard = E2E_SERIAL.lock().await;
+    f.await
+}
 
 use std::net::{TcpListener as StdTcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -341,7 +355,7 @@ pub async fn eventually<T>(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scenario_reverse_ws_full_chain() {
-    if let Err(e) = scenario_reversews::run().await {
+    if let Err(e) = serial(scenario_reversews::run()).await {
         eprintln!("\n[scenario_reverse_ws_full_chain] 失败：{e:#}");
         panic!("反向WS全链场景失败：{e:#}");
     }
@@ -349,7 +363,7 @@ async fn scenario_reverse_ws_full_chain() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scenario_forward_ws_full_chain() {
-    if let Err(e) = scenario_transports::forward_ws().await {
+    if let Err(e) = serial(scenario_transports::forward_ws()).await {
         eprintln!("\n[scenario_forward_ws_full_chain] 失败：{e:#}");
         panic!("正向WS全链场景失败：{e:#}");
     }
@@ -357,7 +371,7 @@ async fn scenario_forward_ws_full_chain() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scenario_http_api_webhook_full_chain() {
-    if let Err(e) = scenario_transports::http_api().await {
+    if let Err(e) = serial(scenario_transports::http_api()).await {
         eprintln!("\n[scenario_http_api_webhook_full_chain] 失败：{e:#}");
         panic!("HTTP API+Webhook 全链场景失败：{e:#}");
     }
@@ -365,8 +379,40 @@ async fn scenario_http_api_webhook_full_chain() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scenario_connect_noise_full_chain() {
-    if let Err(e) = scenario_connect::run().await {
+    if let Err(e) = serial(scenario_connect::run()).await {
         eprintln!("\n[scenario_connect_noise_full_chain] 失败：{e:#}");
         panic!("Connect Noise 全链场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_lifecycle_wrong_token() {
+    if let Err(e) = serial(scenario_lifecycle::wrong_token_rejected()).await {
+        eprintln!("\n[scenario_lifecycle_wrong_token] 失败：{e:#}");
+        panic!("错误token拒绝场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_lifecycle_reconnect() {
+    if let Err(e) = serial(scenario_lifecycle::reconnect_after_drop()).await {
+        eprintln!("\n[scenario_lifecycle_reconnect] 失败：{e:#}");
+        panic!("断线重连场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_lifecycle_dual_bots() {
+    if let Err(e) = serial(scenario_lifecycle::dual_bots()).await {
+        eprintln!("\n[scenario_lifecycle_dual_bots] 失败：{e:#}");
+        panic!("双bot共存场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_lifecycle_heartbeat_timeout() {
+    if let Err(e) = serial(scenario_lifecycle::heartbeat_timeout()).await {
+        eprintln!("\n[scenario_lifecycle_heartbeat_timeout] 失败：{e:#}");
+        panic!("心跳超时断链场景失败：{e:#}");
     }
 }
