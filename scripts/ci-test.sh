@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# NyaNyaBot 完整测试脚本（本地 / CI 通用）。
+#
+# 覆盖四个层级，任何一步失败即退出：
+#   1. cargo fmt --check          —— 格式门槛
+#   2. cargo clippy --all-targets —— 静态检查门槛（-D warnings，零告警）
+#   3. 宿主 cargo test --workspace —— 全部单元测试 + 14 个集成测试二进制
+#      （含真实 TCP e2e、OneBot 四传输 e2e、插件 gRPC 子进程、
+#        Web REST/鉴权；postgres_logs 连不上 PG 时自动 skip）
+#   4. Connect 侧测试             —— 166 单元 + dual_process_e2e 双进程 e2e
+#
+# 用法：
+#   ./scripts/ci-test.sh              # 完整跑（默认）
+#   CONNECT_DIR=/path/to/NyaNyaBotConnect ./scripts/ci-test.sh
+#
+# 环境变量：
+#   CONNECT_DIR  —— NyaNyaBotConnect 的路径（CI 中由 workflow 重接线后传入）
+#   CARGO_BIN    —— cargo 可执行文件（默认自动探测：zsh -lc 下含 /opt/homebrew）
+
+set -euo pipefail
+
+# ---------- 工具函数 ----------
+log()  { printf '\033[1;36m[ci-test]\033[0m %s\n' "$*"; }
+fail() { printf '\033[1;31m[ci-test][FAIL]\033[0m %s\n' "$*"; exit 1; }
+
+# ---------- cargo 探测 ----------
+# 本地 macOS 环境 cargo 在 /opt/homebrew/bin（需要 zsh -l 加载），
+# CI（ubuntu）cargo 在 PATH 里。两处都试。
+detect_cargo() {
+    if [[ -n "${CARGO_BIN:-}" ]]; then
+        echo "$CARGO_BIN"; return
+    fi
+    if command -v cargo >/dev/null 2>&1; then
+        command -v cargo; return
+    fi
+    if [[ -x /opt/homebrew/bin/cargo ]]; then
+        echo /opt/homebrew/bin/cargo; return
+    fi
+    local from_zsh
+    from_zsh=$(zsh -l -c 'command -v cargo' 2>/dev/null || true)
+    [[ -n "$from_zsh" ]] && { echo "$from_zsh"; return; }
+    echo ""
+}
+CARGO=$(detect_cargo)
+[[ -n "$CARGO" ]] || fail "找不到 cargo：请通过 CARGO_BIN 指定，或确认 PATH"
+log "cargo = $CARGO ($("$CARGO" --version))"
+
+# ---------- 仓库定位 ----------
+# 脚本位于 NyaNyaBot 仓库的 scripts/ 下；Connect 默认是同级目录。
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HOST_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+CONNECT_DIR="${CONNECT_DIR:-$(cd "$HOST_DIR/.." && pwd)/NyaNyaBotConnect}"
+
+[[ -d "$HOST_DIR/crates/nyanyabot" ]] || fail "宿主目录结构异常：$HOST_DIR"
+if [[ ! -d "$CONNECT_DIR/src" ]]; then
+    log "警告：未找到 Connect 仓库（$CONNECT_DIR），将跳过第 4 层 Connect 测试"
+    CONNECT_DIR=""
+else
+    log "宿主   = $HOST_DIR"
+    log "Connect = $CONNECT_DIR"
+fi
+
+# ---------- 第 1 层：格式 ----------
+log "── [1/4] cargo fmt --check"
+cd "$HOST_DIR"
+if ! "$CARGO" fmt --check 2>&1; then
+    fail "格式检查未通过：请运行 cargo fmt 后重试"
+fi
+log "格式检查通过"
+
+# ---------- 第 2 层：clippy（零告警门槛）----------
+log "── [2/4] cargo clippy --all-targets -D warnings"
+"$CARGO" clippy --workspace --all-targets -- -D warnings 2>&1 | tail -5
+log "clippy 通过（零告警）"
+
+# ---------- 第 3 层：宿主全量测试（单元 + 集成）----------
+log "── [3/4] 宿主 cargo test --workspace（单元 + 集成 e2e）"
+cd "$HOST_DIR"
+set +e
+TEST_OUTPUT=$("$CARGO" test --workspace 2>&1)
+TEST_STATUS=$?
+set -e
+echo "$TEST_OUTPUT" | grep -E "^test result|Running tests/" || true
+PASSED=$(echo "$TEST_OUTPUT" | grep -E "^test result" | awk -F'[ ;]' '{p+=$4} END{print p+0}')
+FAILED_TOTAL=$(echo "$TEST_OUTPUT" | grep -E "^test result" | awk -F'[ ;]' '{f+=$6} END{print f+0}')
+[[ $TEST_STATUS -eq 0 ]] || fail "宿主测试退出码非零（$TEST_STATUS）"
+[[ $FAILED_TOTAL -eq 0 ]] || fail "宿主测试有 $FAILED_TOTAL 个失败"
+log "宿主全部通过：$PASSED 个测试（含集成 e2e）"
+
+# ---------- 第 4 层：Connect 侧测试 ----------
+if [[ -n "$CONNECT_DIR" ]]; then
+    log "── [4/4] Connect cargo test（单元 + dual_process_e2e）"
+    cd "$CONNECT_DIR"
+    set +e
+    CT_OUTPUT=$("$CARGO" test 2>&1)
+    CT_STATUS=$?
+    set -e
+    echo "$CT_OUTPUT" | grep -E "^test result" || true
+    CT_PASSED=$(echo "$CT_OUTPUT" | grep -E "^test result" | awk -F'[ ;]' '{p+=$4} END{print p+0}')
+    CT_FAILED=$(echo "$CT_OUTPUT" | grep -E "^test result" | awk -F'[ ;]' '{f+=$6} END{print f+0}')
+    [[ $CT_STATUS -eq 0 ]] || fail "Connect 测试退出码非零（$CT_STATUS）"
+    [[ $CT_FAILED -eq 0 ]] || fail "Connect 测试有 $CT_FAILED 个失败"
+    log "Connect 全部通过：$CT_PASSED 个测试"
+
+    log "══════════════════════════════════════"
+    log "总结：宿主 $PASSED + Connect $CT_PASSED = $((PASSED + CT_PASSED)) 个测试全部通过"
+else
+    log "══════════════════════════════════════"
+    log "总结：宿主 $PASSED 个测试全部通过（Connect 未配置，已跳过）"
+fi
