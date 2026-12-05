@@ -1,0 +1,374 @@
+//! Fake IM 模拟器：把 OneBot v11 端点模拟成一个「真实」IM 提供端进程。
+//!
+//! 生产中这一侧是 NapCat / Lagrange / LuckyLillia 等。本模拟器实现
+//! **通用 OneBot v11 人格**（5 平台 quirks 差异由 `nyanyabot_connect::platform`
+//! 的 provider 表描述，模拟器后续版本可加载同一张表模拟各平台——首期先通用）。
+//!
+//! 行为特征（模拟「真的 IM」）：
+//! - 收到 `send_msg` 返回**递增的 message_id**（不是固定 42）
+//! - 主动按间隔推心跳事件（lifecycle）
+//! - 查询类 action（get_login_info / get_version_info）返回合理结构
+//! - 支持反向 WS（作为 client 连宿主）与正向 WS（作为 server 等宿主连）
+//! - 会话记录：全部收到的事件与 action 调用都留档，供编排器断言
+//!
+//! 以库形式提供（由 e2e 测试进程内启动一个模拟器实例监听独立端口，
+//! 或 spawn 独立进程——两种模式共用本实现）。
+
+#![allow(dead_code)]
+
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::ws::{Message, WebSocket};
+use axum::extract::{State, WebSocketUpgrade};
+use axum::routing::get;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+// ---------------------------------------------------------------------------
+// 会话记录（黑盒断言的观测面）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ActionCall {
+    pub action: String,
+    pub params: Value,
+    pub echo: Value,
+}
+
+#[derive(Debug, Default)]
+pub struct ImRecord {
+    pub calls: Vec<ActionCall>,
+    pub send_params: Vec<Value>,
+}
+
+/// 模拟器的观测句柄：测试拿它断言「宿主/插件最终对 IM 做了什么」。
+#[derive(Clone)]
+pub struct ImHandle {
+    record: Arc<Mutex<ImRecord>>,
+    pub next_message_id: Arc<AtomicI64>,
+    /// 心跳控制：true = 主动推 lifecycle 心跳。
+    pub heartbeat: Arc<std::sync::atomic::AtomicBool>,
+    pub self_id: i64,
+}
+
+impl ImHandle {
+    pub fn record_snapshot(&self) -> ImRecord {
+        let g = self.record.lock().unwrap();
+        ImRecord {
+            calls: g.calls.clone(),
+            send_params: g.send_params.clone(),
+        }
+    }
+
+    pub fn send_snapshot(&self) -> Vec<Value> {
+        self.record.lock().unwrap().send_params.clone()
+    }
+
+    pub fn next_msg_id(&self) -> i64 {
+        self.next_message_id.fetch_add(1, Ordering::SeqCst) + 1000
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 通用 OneBot v11 人格
+// ---------------------------------------------------------------------------
+
+pub fn generic_version_info() -> Value {
+    json!({
+        "app_name": "FakeIM",
+        "app_version": "1.0.0",
+        "protocol_version": "v11",
+        "impl": "fake-im-simulator",
+    })
+}
+
+fn persona_dispatch(msg: Value, handle: &ImHandle) -> Value {
+    let action = msg
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let echo = msg.get("echo").cloned().unwrap_or(Value::Null);
+    handle.record.lock().unwrap().calls.push(ActionCall {
+        action: action.clone(),
+        params: msg.get("params").cloned().unwrap_or(json!({})),
+        echo: echo.clone(),
+    });
+
+    let retcode = 0;
+    let data: Value = match action.as_str() {
+        "get_version_info" | "get_version" => generic_version_info(),
+        "get_login_info" | "get_login" => json!({"user_id": handle.self_id, "nickname": "FakeIM"}),
+        "send_msg" | "send_private_msg" | "send_group_msg" => {
+            let mid = handle.next_msg_id();
+            handle
+                .record
+                .lock()
+                .unwrap()
+                .send_params
+                .push(msg.get("params").cloned().unwrap_or(json!({})));
+            json!({"message_id": mid})
+        }
+        "send_like"
+        | "set_group_kick"
+        | "set_group_ban"
+        | "set_group_leave"
+        | "set_friend_add_request"
+        | "set_group_add_request" => json!({}),
+        "get_msg" => json!({
+            "message_id": 1234,
+            "real_id": 1234,
+            "sender": {"user_id": 2001, "nickname": "FakeUser", "card": ""},
+            "time": 1700000000,
+            "message": "hello",
+            "raw_message": "hello",
+        }),
+        "delete_msg" | "set_msg_emoji_like" | "send_group_forward_msg" => json!({}),
+        "get_image" => json!({"file": "fake.jpg", "url": "https://example.invalid/fake.jpg"}),
+        _ => {
+            // 允许未知 action（宿主的 provider 探测只走 get_version_info，这里兜底）
+            json!({})
+        }
+    };
+    json!({
+        "status": "ok",
+        "retcode": retcode,
+        "data": data,
+        "echo": echo,
+    })
+}
+
+pub async fn answer_with(handle: &ImHandle, msg: Value) -> Value {
+    persona_dispatch(msg, handle)
+}
+
+// ---------------------------------------------------------------------------
+// 正向 WS：宿主作为 client 连模拟器（模拟器是 WS server）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct SimState {
+    pub handle: ImHandle,
+}
+
+pub async fn serve_forward_ws(handle: ImHandle) -> anyhow::Result<u16> {
+    let port = crate::alloc_port();
+    let state = SimState { handle };
+    let app = Router::new()
+        .route("/ws", get(ws_upgrade))
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(port)
+}
+
+async fn ws_upgrade(
+    State(state): State<SimState>,
+    ws: WebSocketUpgrade,
+) -> axum::response::Response {
+    ws.on_upgrade(move |socket| ws_session(socket, state.handle))
+}
+
+async fn ws_session(socket: WebSocket, handle: ImHandle) {
+    let (mut sender, mut receiver) = socket.split();
+    // 心跳任务：每 30s 推 lifecycle（模拟真实 IM 的 keepalive）
+    let (hb_tx, mut hb_rx) = mpsc::channel::<Value>(8);
+    let hb_handle = handle.clone();
+    tokio::spawn(async move {
+        loop {
+            if hb_handle.heartbeat.load(Ordering::SeqCst) {
+                let _ = hb_tx
+                    .send(json!({
+                        "post_type": "meta_event",
+                        "meta_event_type": "heartbeat",
+                        "self_id": hb_handle.self_id,
+                        "time": 1700000000,
+                        "status": {"online": true, "good": true},
+                    }))
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
+    loop {
+        tokio::select! {
+            frame = receiver.next() => {
+                let Some(Ok(msg)) = frame else { break };
+                if let Message::Text(txt) = msg {
+                    let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
+                    let reply = persona_dispatch(v, &handle);
+                    if sender.send(Message::Text(reply.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            hb = hb_rx.recv() => {
+                let Some(ev) = hb else { break };
+                if sender
+                    .send(Message::Text(ev.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 反向 WS：模拟器作为 client 主动连宿主
+// ---------------------------------------------------------------------------
+
+/// 主动连接宿主的反向 WS 端点；返回一个可以随时发事件/断线的驱动句柄。
+pub async fn connect_reverse_ws(
+    url: &str,
+    access_token: &str,
+    self_id: i64,
+) -> anyhow::Result<ReverseWsClient> {
+    let (ws, _resp) = tokio_tungstenite::connect_async(url).await?;
+    ReverseWsClient::new(ws, access_token, self_id).await
+}
+
+pub struct ReverseWsClient {
+    pub ws: futures_util::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tokio_tungstenite::tungstenite::Message,
+    >,
+    pub rx: futures_util::stream::SplitStream<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    >,
+    pub handle: ImHandle,
+    /// 宿主 action 请求发到这个通道；由调用方决定怎么回答。
+    pub inbox: mpsc::Receiver<Value>,
+    inbox_tx: mpsc::Sender<Value>,
+}
+
+impl ReverseWsClient {
+    pub async fn new(
+        ws: tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        _access_token: &str,
+        self_id: i64,
+    ) -> anyhow::Result<Self> {
+        let (ws_tx, ws_rx) = ws.split();
+        let handle = ImHandle {
+            record: Arc::new(Mutex::new(ImRecord::default())),
+            next_message_id: Arc::new(AtomicI64::new(0)),
+            heartbeat: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            self_id,
+        };
+        let (inbox_tx, inbox) = mpsc::channel(64);
+        Ok(Self {
+            ws: ws_tx,
+            rx: ws_rx,
+            handle,
+            inbox,
+            inbox_tx,
+        })
+    }
+
+    /// 向宿主推一个 OneBot 事件。
+    pub async fn push_event(&mut self, event: Value) -> anyhow::Result<()> {
+        use futures_util::SinkExt;
+        self.ws
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                event.to_string().into(),
+            ))
+            .await?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 事件构造器（模拟「真实用户行为」的消息形态）
+// ---------------------------------------------------------------------------
+
+pub mod ev {
+    use serde_json::{Value, json};
+
+    pub fn group_message(self_id: i64, group_id: i64, user_id: i64, text: &str) -> Value {
+        json!({
+            "post_type": "message",
+            "message_type": "group",
+            "sub_type": "normal",
+            "message_id": rand_id(),
+            "user_id": user_id,
+            "group_id": group_id,
+            "self_id": self_id,
+            "time": 1700000000,
+            "raw_message": text,
+            "message": text,
+            "sender": {
+                "user_id": user_id,
+                "nickname": format!("User{user_id}"),
+                "card": "",
+                "role": "member",
+            },
+        })
+    }
+
+    pub fn private_message(self_id: i64, user_id: i64, text: &str) -> Value {
+        json!({
+            "post_type": "message",
+            "message_type": "private",
+            "sub_type": "friend",
+            "message_id": rand_id(),
+            "user_id": user_id,
+            "self_id": self_id,
+            "time": 1700000000,
+            "raw_message": text,
+            "message": text,
+            "sender": {"user_id": user_id, "nickname": format!("User{user_id}")},
+        })
+    }
+
+    pub fn cq_group_message(self_id: i64, group_id: i64, user_id: i64, cq: &str) -> Value {
+        let mut ev = group_message(self_id, group_id, user_id, cq);
+        ev["raw_message"] = Value::String(cq.into());
+        ev
+    }
+
+    pub fn group_recall(self_id: i64, group_id: i64, user_id: i64, message_id: i64) -> Value {
+        json!({
+            "post_type": "notice",
+            "notice_type": "group_recall",
+            "group_id": group_id,
+            "user_id": user_id,
+            "operator_id": user_id,
+            "message_id": message_id,
+            "self_id": self_id,
+            "time": 1700000000,
+        })
+    }
+
+    pub fn friend_request(self_id: i64, user_id: i64, flag: &str) -> Value {
+        json!({
+            "post_type": "request",
+            "request_type": "friend",
+            "user_id": user_id,
+            "comment": "fake request",
+            "flag": flag,
+            "self_id": self_id,
+            "time": 1700000000,
+        })
+    }
+
+    fn rand_id() -> i64 {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        static SEQ: AtomicI64 = AtomicI64::new(5000);
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    }
+}
