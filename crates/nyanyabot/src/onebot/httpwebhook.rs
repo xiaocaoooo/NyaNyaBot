@@ -107,7 +107,7 @@ async fn receive(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(reason) = check_token(&state.secret, &headers, query.access_token.as_deref()) {
+    if let Err(reason) = nyanyabot_connect::shared::check_inbound_token(&state.secret, &headers, query.access_token.as_deref()) {
         warn!(reason = %reason, "http_webhook: rejected");
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
@@ -130,41 +130,6 @@ async fn receive(
 }
 
 /// 校验 token。`expected` 为空表示不校验。
-fn check_token(expected: &str, headers: &HeaderMap, query: Option<&str>) -> Result<(), String> {
-    if expected.is_empty() {
-        return Ok(());
-    }
-
-    // Authorization: Bearer <token>
-    if let Some(raw) = headers.get("authorization").and_then(|v| v.to_str().ok())
-        && let Some(token) = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))
-        && constant_time_eq(token, expected)
-    {
-        return Ok(());
-    }
-
-    // ?access_token=<token>
-    if let Some(token) = query
-        && constant_time_eq(token, expected)
-    {
-        return Ok(());
-    }
-
-    Err("invalid access token".to_string())
-}
-
-/// 恒定时间字符串比较，避免通过响应时间逐字节猜测 token。
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
 
 #[async_trait]
 impl OneBotTransport for HttpWebhook {
@@ -194,41 +159,41 @@ mod tests {
 
     #[test]
     fn empty_secret_skips_check() {
-        assert!(check_token("", &HeaderMap::new(), None).is_ok());
+        assert!(nyanyabot_connect::shared::check_inbound_token("", &HeaderMap::new(), None).is_ok());
     }
 
     #[test]
     fn bearer_header_is_accepted() {
         let h = headers_with("Bearer s3cret");
-        assert!(check_token("s3cret", &h, None).is_ok());
+        assert!(nyanyabot_connect::shared::check_inbound_token("s3cret", &h, None).is_ok());
     }
 
     #[test]
     fn lowercase_bearer_is_accepted() {
         // 大小写不敏感，避免实现差异导致鉴权莫名失败
         let h = headers_with("bearer s3cret");
-        assert!(check_token("s3cret", &h, None).is_ok());
+        assert!(nyanyabot_connect::shared::check_inbound_token("s3cret", &h, None).is_ok());
     }
 
     #[test]
     fn query_token_is_accepted() {
-        assert!(check_token("s3cret", &HeaderMap::new(), Some("s3cret")).is_ok());
+        assert!(nyanyabot_connect::shared::check_inbound_token("s3cret", &HeaderMap::new(), Some("s3cret")).is_ok());
     }
 
     #[test]
     fn wrong_token_is_rejected() {
         let h = headers_with("Bearer wrong");
-        assert!(check_token("s3cret", &h, None).is_err());
-        assert!(check_token("s3cret", &HeaderMap::new(), Some("wrong")).is_err());
-        assert!(check_token("s3cret", &HeaderMap::new(), None).is_err());
+        assert!(nyanyabot_connect::shared::check_inbound_token("s3cret", &h, None).is_err());
+        assert!(nyanyabot_connect::shared::check_inbound_token("s3cret", &HeaderMap::new(), Some("wrong")).is_err());
+        assert!(nyanyabot_connect::shared::check_inbound_token("s3cret", &HeaderMap::new(), None).is_err());
     }
 
     #[test]
     fn constant_time_eq_matches_string_equality() {
-        assert!(constant_time_eq("abc", "abc"));
-        assert!(!constant_time_eq("abc", "abd"));
-        assert!(!constant_time_eq("abc", "ab"));
-        assert!(constant_time_eq("", ""));
+        assert!(nyanyabot_connect::shared::constant_time_eq("abc", "abc"));
+        assert!(!nyanyabot_connect::shared::constant_time_eq("abc", "abd"));
+        assert!(!nyanyabot_connect::shared::constant_time_eq("abc", "ab"));
+        assert!(nyanyabot_connect::shared::constant_time_eq("", ""));
     }
 
     #[test]
