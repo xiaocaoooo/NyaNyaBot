@@ -80,7 +80,9 @@ set +e
 TEST_OUTPUT=$("$CARGO" test --workspace 2>&1)
 TEST_STATUS=$?
 set -e
-echo "$TEST_OUTPUT" | grep -E "^test result|Running tests/" || true
+echo "$TEST_OUTPUT" | grep -E "^test result|Running tests/|FAILED$" || true
+# 失败场景名现形（Ubuntu 上 e2e 场景失败时的唯一线索）
+echo "$TEST_OUTPUT" | grep -E "^(test scenario|failures:$|    scenario_)" -A1 || true
 PASSED=$(echo "$TEST_OUTPUT" | grep -E "^test result" | awk -F'[ ;]' '{p+=$4} END{print p+0}')
 FAILED_TOTAL=$(echo "$TEST_OUTPUT" | grep -E "^test result" | awk -F'[ ;]' '{f+=$6} END{print f+0}')
 [[ $TEST_STATUS -eq 0 ]] || fail "宿主测试退出码非零（$TEST_STATUS）"
