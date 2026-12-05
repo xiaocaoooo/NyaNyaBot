@@ -74,15 +74,16 @@ log "── [2/4] cargo clippy --all-targets -D warnings"
 log "clippy 通过（零告警）"
 
 # ---------- 第 3 层：宿主全量测试（单元 + 集成）----------
-log "── [3/4] 宿主 cargo test --workspace（单元 + 集成 e2e）"
+log "── [3/4] 宿主 cargo test --workspace（单元 + 集成 e2e；不含 e2e_full 场景）"
+# e2e_full 的 12 个生产场景留到 3.5 层独占跑：它们拉真实宿主/插件进程，
+# 与其余测试并行会在 2 核 runner 上抢 CPU 导致等待超时（实测 6/12 失败）。
+# 所有场景函数名以 scenario_ 开头，--skip 不会误伤（已 grep 验证）。
 cd "$HOST_DIR"
 set +e
-TEST_OUTPUT=$("$CARGO" test --workspace 2>&1)
+TEST_OUTPUT=$("$CARGO" test --workspace -- --skip scenario_)
 TEST_STATUS=$?
 set -e
-echo "$TEST_OUTPUT" | grep -E "^test result|Running tests/|FAILED$" || true
-# 失败诊断：场景名 + panic 文本（Ubuntu 上 e2e 场景失败时的唯一线索）
-echo "$TEST_OUTPUT" | grep -E "panicked at|失败：" -A2 || true
+echo "$TEST_OUTPUT" | grep -E "^test result|Running tests/" || true
 PASSED=$(echo "$TEST_OUTPUT" | grep -E "^test result" | awk -F'[ ;]' '{p+=$4} END{print p+0}')
 FAILED_TOTAL=$(echo "$TEST_OUTPUT" | grep -E "^test result" | awk -F'[ ;]' '{f+=$6} END{print f+0}')
 [[ $TEST_STATUS -eq 0 ]] || fail "宿主测试退出码非零（$TEST_STATUS）"
@@ -94,12 +95,18 @@ log "宿主全部通过：$PASSED 个测试（含集成 e2e）"
 # 串行锁内部保证（约 35-60s）；PG 落库场景读 $NYANYABOT_TEST_DATABASE_URI，
 # 不可达时优雅跳过（CI 有 Postgres service 时真跑）。
 log "── [3.5/4] 生产环境黑盒 E2E（e2e_full：12 场景）"
+# Connect 是独立仓库二进制，先显式构建（场景内 ensure_external_bin 会
+# 兜底，但预构建让首个场景不承担冷编译时间）。
+if [[ -n "$CONNECT_DIR" ]]; then
+    "$CARGO" build --manifest-path "$CONNECT_DIR/Cargo.toml" --bins 2>&1 | tail -2 || true
+fi
 cd "$HOST_DIR"
 set +e
 E2E_OUTPUT=$("$CARGO" test -p nyanyabot --test e2e_full 2>&1)
 E2E_STATUS=$?
 set -e
 echo "$E2E_OUTPUT" | grep -E "^test scenario|^test result: (ok|FAILED)" || true
+echo "$E2E_OUTPUT" | grep -E "panicked at" -A1 || true
 # 注意：脚本 set -euo pipefail —— grep 无匹配 rc=1 会经 pipefail 杀死整条
 # 管道再触发 set -e 静默退出。子 shell 分组 + || true 归零返回码。
 E2E_FAILED=$(echo "$E2E_OUTPUT" | { grep -E "^test result: FAILED" || true; } | awk -F'[ ;]' '{f+=$6} END{print f+0}')
