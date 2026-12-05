@@ -57,9 +57,17 @@ pub struct ImHandle {
     pub forward_clients: Arc<std::sync::atomic::AtomicUsize>,
     /// 正向 WS 的事件广播通道（实例级）。
     pub forward_event_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Value>>>>,
+    /// 平台人格：get_version_info 应答时用的 app_name（默认 "FakeIM"）。
+    /// 5 平台人格场景用它模拟 NapCat/Lagrange 等各家的版本指纹。
+    pub persona_app_name: Arc<Mutex<String>>,
 }
 
 impl ImHandle {
+    /// 换上平台人格：后续 get_version_info 的应答 app_name 换成指定平台。
+    pub fn set_persona_app_name(&self, name: &str) {
+        *self.persona_app_name.lock().unwrap() = name.to_string();
+    }
+
     pub fn record_snapshot(&self) -> ImRecord {
         let g = self.record.lock().unwrap();
         ImRecord {
@@ -85,6 +93,7 @@ impl ImHandle {
             self_id,
             forward_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             forward_event_tx: Arc::new(Mutex::new(None)),
+            persona_app_name: Arc::new(Mutex::new("FakeIM".to_string())),
         }
     }
 
@@ -98,6 +107,7 @@ impl ImHandle {
             self_id,
             forward_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             forward_event_tx: Arc::new(Mutex::new(None)),
+            persona_app_name: Arc::new(Mutex::new("FakeIM".to_string())),
         }
     }
 
@@ -131,7 +141,8 @@ pub fn generic_version_info() -> Value {
     })
 }
 
-fn persona_dispatch(msg: Value, handle: &ImHandle) -> Value {
+pub fn persona_dispatch(msg: Value, handle: &ImHandle) -> Value {
+    let persona = handle.persona_app_name.lock().unwrap().clone();
     let action = msg
         .get("action")
         .and_then(Value::as_str)
@@ -146,7 +157,11 @@ fn persona_dispatch(msg: Value, handle: &ImHandle) -> Value {
 
     let retcode = 0;
     let data: Value = match action.as_str() {
-        "get_version_info" | "get_version" => generic_version_info(),
+        "get_version_info" | "get_version" => {
+            let mut v = generic_version_info();
+            v["app_name"] = Value::String(persona);
+            v
+        }
         "get_login_info" | "get_login" => json!({"user_id": handle.self_id, "nickname": "FakeIM"}),
         "send_msg" | "send_private_msg" | "send_group_msg" => {
             let mid = handle.next_msg_id();
@@ -376,6 +391,7 @@ impl ReverseWsClient {
             self_id,
             forward_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             forward_event_tx: Arc::new(Mutex::new(None)),
+            persona_app_name: Arc::new(Mutex::new("FakeIM".to_string())),
         };
         let (inbox_tx, inbox) = mpsc::channel(64);
         Ok(Self {
@@ -477,5 +493,67 @@ pub mod ev {
         use std::sync::atomic::{AtomicI64, Ordering};
         static SEQ: AtomicI64 = AtomicI64::new(5000);
         SEQ.fetch_add(1, Ordering::SeqCst)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 共用泵：FakeIM 作为反向 WS client 连宿主（应答 action + 推事件）
+// ---------------------------------------------------------------------------
+
+pub struct RevWsLink {
+    pub handle: ImHandle,
+    push_tx: tokio::sync::mpsc::UnboundedSender<Value>,
+    close_tx: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+/// 连上宿主反向 WS 并起应答泵；返回可推事件/主动关的驱动句柄。
+pub async fn rev_ws_pump(url: &str, handle: ImHandle) -> anyhow::Result<RevWsLink> {
+    let (ws, _resp) = tokio_tungstenite::connect_async(url).await?;
+    let h = handle.clone();
+    let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let (close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (mut ws_tx, mut ws_rx) = ws.split();
+
+    let h_in = h.clone();
+    tokio::spawn(async move {
+        use tokio_tungstenite::tungstenite::Message;
+        loop {
+            tokio::select! {
+                frame = ws_rx.next() => {
+                    let Some(Ok(Message::Text(txt))) = frame else { break };
+                    let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
+                    let reply = crate::fake_im::answer_with(&h_in, v).await;
+                    if ws_tx.send(Message::Text(reply.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+                ev = push_rx.recv() => {
+                    let Some(ev) = ev else { break };
+                    if ws_tx.send(Message::Text(ev.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ = close_rx.recv() => {
+                    let _ = ws_tx.close().await;
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok(RevWsLink {
+        handle,
+        push_tx,
+        close_tx,
+    })
+}
+
+impl RevWsLink {
+    pub async fn push(&self, event: Value) -> anyhow::Result<()> {
+        self.push_tx.send(event).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    pub async fn close(&self) {
+        let _ = self.close_tx.send(());
     }
 }
