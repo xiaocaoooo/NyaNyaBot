@@ -236,7 +236,7 @@ fn check_access_token(
         && let Ok(text) = value.to_str()
         && let Some((scheme, token)) = text.split_once(' ')
         && scheme.eq_ignore_ascii_case("bearer")
-        && constant_time_eq(token.trim(), expected)
+        && nyanyabot_connect::shared::constant_time_eq(token.trim(), expected)
     {
         return Ok(());
     }
@@ -247,25 +247,13 @@ fn check_access_token(
                 Some(kv) => kv,
                 None => continue,
             };
-            if key == "access_token" && constant_time_eq(&percent_decode(value), expected) {
+            if key == "access_token" && nyanyabot_connect::shared::constant_time_eq(&percent_decode(value), expected) {
                 return Ok(());
             }
         }
     }
 
     Err("access token missing or mismatched".to_string())
-}
-
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 /// 最小百分号解码，只处理 `%XX` 与 `+`，足够覆盖查询参数里的令牌。

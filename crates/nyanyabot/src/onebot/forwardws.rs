@@ -89,7 +89,7 @@ impl ForwardWs {
                 // 断线：清空在途请求，避免调用方一直等到超时
                 self.clear_link();
 
-                let delay = jitter(backoff);
+                let delay = nyanyabot_connect::shared::jitter(backoff);
                 debug!(secs = delay, "forward_ws: reconnecting");
                 tokio::time::sleep(Duration::from_secs(delay)).await;
                 backoff = (backoff * 2).min(max);
@@ -279,21 +279,6 @@ impl OneBotTransport for ForwardWs {
     }
 }
 
-/// 指数退避叠加 ±20% 抖动，避免多 bot 同时重连造成惊群。
-fn jitter(secs: u64) -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0);
-    let span = secs / 5; // 20%
-    if span == 0 {
-        return secs.max(1);
-    }
-    let offset = nanos % (span * 2 + 1);
-    (secs - span + offset).max(1)
-}
-
 fn uuid() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
@@ -314,10 +299,10 @@ mod tests {
         for base in [1u64, 5, 10, 60] {
             let span = base / 5;
             for _ in 0..50 {
-                let got = jitter(base);
+                let got = nyanyabot_connect::shared::jitter(base);
                 assert!(
                     got >= base.saturating_sub(span) && got <= base + span,
-                    "jitter({base}) = {got} out of range"
+                    "nyanyabot_connect::shared::jitter({base}) = {got} out of range"
                 );
                 assert!(got >= 1, "backoff must never be zero");
             }
@@ -327,8 +312,8 @@ mod tests {
     #[test]
     fn jitter_handles_small_values() {
         // span 为 0 时直接返回原值，且不为 0
-        assert_eq!(jitter(1), 1);
-        assert!(jitter(0) >= 1);
+        assert_eq!(nyanyabot_connect::shared::jitter(1), 1);
+        assert!(nyanyabot_connect::shared::jitter(0) >= 1);
     }
 
     #[test]
