@@ -220,6 +220,10 @@ fn fill_message(out: &mut Map<String, Value>, obj: &Map<String, Value>, self_id:
         out.insert("channel_id_str".into(), json!(channel_id));
     }
     out.insert("message_id".into(), json!(message_id));
+    // `real_seq` 是宿主去重键。Milky 侧由 `message_seq` 提供；Satori 没有同名字段，
+    // 用已算好的稳定 message id 充当 —— 不补的话，Satori 部署下去重会完全失效，
+    // 同一条消息可能被反复处理，插件就能「感知到」自己跑在哪个协议上。
+    out.insert("real_seq".into(), json!(message_id));
     if !message_id_text.is_empty() {
         out.insert("message_id_str".into(), json!(message_id_text));
     }

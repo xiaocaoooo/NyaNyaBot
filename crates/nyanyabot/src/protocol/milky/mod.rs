@@ -119,7 +119,14 @@ impl ProtocolAdapter for MilkyAdapter {
     }
 
     async fn call(&self, _self_id: i64, action: &str, params: Value) -> Result<ApiResponse> {
-        let (endpoint, body) = translate::translate_action(action, &params)?;
+        let (endpoint, body) = match translate::translate_action(action, &params) {
+            Ok(v) => v,
+            // 协议不支持：归一化成结构化失败，而不是抛 Err 变成 gRPC 异常
+            Err(err) if super::is_unsupported_action(&err) => {
+                return Ok(super::unsupported_action_response(action, "milky"));
+            }
+            Err(err) => return Err(err),
+        };
         let mut response = self.api.post(&endpoint, body).await?;
         // 成功响应才造型：失败响应的 `data` 通常是 null，造零会让插件误判成功。
         if response.status == "ok" {
@@ -135,6 +142,36 @@ impl ProtocolAdapter for MilkyAdapter {
 
     fn capabilities(&self) -> Capabilities {
         self.caps.clone()
+    }
+}
+
+#[cfg(test)]
+mod unsupported_action_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 协议不支持的 action 必须返回**结构化失败**，而不是 Err。
+    ///
+    /// `translate_action` 在访问网络之前就会失败，因此这里不需要真实协议端。
+    /// 若返回 Err，宿主会把它转成 gRPC `Status::internal`，
+    /// 插件就会「感知到」自己跑在 Milky 而不是 OneBot 上。
+    #[tokio::test]
+    async fn unsupported_action_returns_structured_failure() {
+        let adapter = MilkyAdapter::new(&MilkySettings {
+            endpoint: "http://127.0.0.1:1".to_string(),
+            access_token: String::new(),
+            self_id: 1,
+            ..Default::default()
+        });
+
+        let resp = adapter
+            .call(1, "definitely_not_an_action", json!({}))
+            .await
+            .expect("不支持的 action 不应产生 Err");
+
+        assert_eq!(resp.status, "failed");
+        assert_eq!(resp.retcode, crate::protocol::UNSUPPORTED_ACTION_RETCODE);
+        assert!(resp.msg.contains("definitely_not_an_action"));
     }
 }
 

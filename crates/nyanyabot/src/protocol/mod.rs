@@ -24,12 +24,60 @@ use serde_json::Value;
 
 use crate::onebot::ob11::ApiResponse;
 
+pub mod connect;
 pub mod milky;
 pub mod onebot;
 pub mod satori;
 
 /// 事件接收器。所有协议的入站事件最终都汇入同一个 sink。
 pub type EventSink = Arc<dyn Fn(Value) + Send + Sync>;
+
+/// 「动作在当前协议下不支持」的统一失败响应。
+///
+/// # 为什么必须是 `Ok(ApiResponse)` 而不是 `Err`
+///
+/// 插件的 `call_onebot` 返回值经 gRPC 传来：若适配器返回 `Err`，宿主会把它转成
+/// **gRPC `Status::internal`**；而 OneBot 侧对不存在的 action 返回的是结构化
+/// `{"status":"failed","retcode":1404}`。
+///
+/// 同一个插件代码，在 OneBot 下拿到 JSON、在 Milky/Satori 下拿到 gRPC 异常 ——
+/// 这就等于**让插件感知到了底层协议**，违背「插件无感」的设计目标。
+///
+/// 因此凡是「协议不支持」这类**业务性失败**，一律归一化成结构化响应。
+pub const UNSUPPORTED_ACTION_RETCODE: i64 = 1404;
+
+/// 内建动作：返回当前已注册适配器的能力列表。
+///
+/// 插件可用 `call_onebot("get_capabilities", {})` 查询，据此决定某项操作是否值得发起，
+/// 而不是靠「调用失败」来猜。
+pub const GET_CAPABILITIES_ACTION: &str = "get_capabilities";
+
+/// 判断一个错误是否是「动作不支持」。
+///
+/// 各适配器的 `translate_action` 在遇到未映射的 action 时统一以
+/// `unsupported action '<name>' ...` 形式 `bail!`，本函数据此识别。
+pub fn is_unsupported_action(err: &anyhow::Error) -> bool {
+    let msg = err.to_string();
+    // 各适配器措辞不同，这里按「语义标记」判断，而不是死抠单一文案：
+    // - Milky:   "unsupported action '<x>' on milky"
+    // - Satori:  "satori: no mapping for onebot action '<x>'"
+    //            "satori: action '<x>' has no satori equivalent ..."
+    msg.contains("unsupported action")
+        || msg.contains("no mapping for onebot action")
+        || msg.contains("has no satori equivalent")
+}
+
+/// 构造「动作不支持」的结构化失败响应。
+pub fn unsupported_action_response(action: &str, protocol: &str) -> ApiResponse {
+    ApiResponse {
+        status: "failed".to_string(),
+        retcode: UNSUPPORTED_ACTION_RETCODE,
+        msg: format!("action '{action}' is not supported by {protocol} adapter"),
+        wording: "该协议不支持此动作".to_string(),
+        data: Value::Null,
+        echo: String::new(),
+    }
+}
 
 /// 协议种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -38,6 +86,11 @@ pub enum ProtocolKind {
     OneBot,
     Milky,
     Satori,
+    /// NyaNyaBotConnect：自有协议 + 应用层加密的桥接端点。
+    ///
+    /// 对 NyaNyaBot 而言它就是普通适配器（连出去、收 OneBot 形状的事件）；
+    /// 协议差异封装在 Connect 侧，宿主不需要感知。
+    Connect,
 }
 
 impl ProtocolKind {
@@ -46,15 +99,21 @@ impl ProtocolKind {
             Self::OneBot => "onebot",
             Self::Milky => "milky",
             Self::Satori => "satori",
+            Self::Connect => "connect",
         }
     }
 
     /// 宽松解析：接受配置或 action 前缀里的多种写法。
+    ///
+    /// ⚠️ 必须覆盖**所有**可能出现在 `native:<proto>.<action>` 里的协议名。
+    /// 漏一个不会报错，而是让 `parse_native_action` 返回 `None`，请求被静默降级成
+    /// 普通 action 路由到错误的适配器 —— 排查成本极高。
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "onebot" | "onebot11" | "ob11" | "onebot_v11" => Some(Self::OneBot),
             "milky" => Some(Self::Milky),
             "satori" => Some(Self::Satori),
+            "connect" | "nyanyabotconnect" | "nyanyabot_connect" => Some(Self::Connect),
             _ => None,
         }
     }
@@ -108,6 +167,75 @@ pub trait ProtocolAdapter: Send + Sync {
     async fn call_native(&self, self_id: i64, action: &str, params: Value) -> Result<Value>;
 
     fn capabilities(&self) -> Capabilities;
+
+    /// 按 `group_id` 查群名。
+    ///
+    /// 只有具备该能力的适配器（如 OneBot 有群列表缓存）才返回 `Some`；
+    /// 其余返回 `None`，由 [`ProtocolRegistry::lookup_group_name`] 继续尝试下一个。
+    /// 提供默认实现是为了不破坏既有适配器。
+    fn group_name(&self, _group_id: i64) -> Option<String> {
+        None
+    }
+
+    /// 供 WebUI 展示的 bot 列表。
+    ///
+    /// 默认实现从 [`Self::bot_ids`] 合成最简信息；具备更丰富元数据的适配器
+    /// （如 OneBot 有昵称、对端地址、群列表）应当覆写。
+    fn bots(&self) -> Vec<BotView> {
+        self.bot_ids()
+            .into_iter()
+            .map(|self_id| BotView {
+                self_id,
+                protocol: self.kind(),
+                online: true,
+                ..Default::default()
+            })
+            .collect()
+    }
+}
+
+/// WebUI 用的机器人视图。
+///
+/// 字段刻意保持与改造前 `api_bots` 输出一致（`remote_addr` / `groups` 等），
+/// 避免前端 `<Dashboard />` 与 `use-info-cache` 因字段缺失而报错。
+/// 非 OneBot 协议填默认值（空字符串 / 空数组）。
+#[derive(Clone, Debug, Serialize)]
+pub struct BotView {
+    pub self_id: i64,
+    pub protocol: ProtocolKind,
+    pub nickname: String,
+    /// 对端地址。OneBot 下是 WS 连接来源；其它协议可填 endpoint 或留空。
+    pub remote_addr: String,
+    /// RFC3339；`None` 时前端显示为空。
+    pub connected_at: Option<String>,
+    pub online: bool,
+    pub group_count: usize,
+    pub groups: Vec<GroupView>,
+}
+
+impl Default for BotView {
+    /// `ProtocolKind` 没有（也不该有）`Default`，这里显式给一个中性默认值。
+    fn default() -> Self {
+        Self {
+            self_id: 0,
+            protocol: ProtocolKind::OneBot,
+            nickname: String::new(),
+            remote_addr: String::new(),
+            connected_at: None,
+            online: true,
+            group_count: 0,
+            groups: Vec::new(),
+        }
+    }
+}
+
+/// WebUI 用的群视图，字段与 `onebot::reversews::Group` 对齐。
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct GroupView {
+    pub group_id: i64,
+    pub group_name: String,
+    pub member_count: i64,
+    pub max_member_count: i64,
 }
 
 /// 已注册适配器集合。
@@ -138,6 +266,43 @@ impl ProtocolRegistry {
 
     pub fn adapters(&self) -> &[Arc<dyn ProtocolAdapter>] {
         &self.adapters
+    }
+
+    /// 聚合所有适配器声明的 bot id（去重、升序）。
+    ///
+    /// 用于「需要看全局有哪些机器人」的场景：dispatch 的自机过滤、WebUI 的 bot 列表。
+    /// 之前的实现只查反向 WS 的连接表，导致纯 Milky / Satori / Connect 部署下
+    /// 拿不到任何 id —— 自机过滤失效会让机器人响应自己发出的命令，形成回环。
+    pub fn all_bot_ids(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = self
+            .adapters
+            .iter()
+            .flat_map(|adapter| adapter.bot_ids())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// 按 `group_id` 反查群名，跨全部适配器取第一个非空结果。
+    ///
+    /// 不具备群列表能力的协议直接返回 `None`，因此这里会自然跳过。
+    pub fn lookup_group_name(&self, group_id: i64) -> Option<String> {
+        self.adapters
+            .iter()
+            .filter_map(|adapter| adapter.group_name(group_id))
+            .find(|name| !name.trim().is_empty())
+    }
+
+    /// 聚合各适配器的 bot 列表，供 WebUI 展示。
+    ///
+    /// 早先 WebUI 只查 `reverse_ws.get_bots()`，纯 Milky / Satori / Connect
+    /// 部署下会显示「0 个机器人」，即使协议其实已连上。
+    pub fn all_bots(&self) -> Vec<BotView> {
+        self.adapters
+            .iter()
+            .flat_map(|adapter| adapter.bots())
+            .collect()
     }
 
     /// 按 `self_id` 定位适配器。
@@ -196,6 +361,19 @@ impl ProtocolRegistry {
     ///
     /// 支持 `native:<protocol>.<action>` 逃生门前缀，其余 action 按 OneBot 语义翻译。
     pub async fn call(&self, self_id: i64, action: &str, params: Value) -> Result<ApiResponse> {
+        // 内建动作：查询当前可用的协议能力。
+        //
+        // 刻意做成「动作」而不是新增 gRPC RPC：插件无需改 proto 就能用，
+        // 也不必为了解协议能力去学一套新接口 —— 它仍然只是在调 OneBot 动作。
+        if action == GET_CAPABILITIES_ACTION {
+            return Ok(ApiResponse {
+                status: "ok".to_string(),
+                retcode: 0,
+                data: serde_json::to_value(self.capabilities()).unwrap_or(Value::Null),
+                ..Default::default()
+            });
+        }
+
         if let Some((kind, native_action)) = parse_native_action(action) {
             let adapter = self.resolve_kind(kind, self_id)?;
             let data = adapter.call_native(self_id, native_action, params).await?;
@@ -251,12 +429,256 @@ pub fn parse_native_action(action: &str) -> Option<(ProtocolKind, &str)> {
 }
 
 #[cfg(test)]
+mod unsupported_action_tests {
+    use super::*;
+
+    #[test]
+    fn marker_matches_adapter_style_errors() {
+        let err = anyhow::anyhow!("unsupported action 'set_group_card' on milky");
+        assert!(is_unsupported_action(&err));
+    }
+
+    #[test]
+    fn ordinary_errors_are_not_marked_unsupported() {
+        let err = anyhow::anyhow!("connection refused");
+        assert!(!is_unsupported_action(&err));
+    }
+
+    #[tokio::test]
+    async fn get_capabilities_action_returns_registered_adapters() {
+        use crate::onebot::reversews::Server as ReverseWsServer;
+        use crate::protocol::onebot::OneBotAdapter;
+        use crate::stats::Stats;
+        use std::sync::Arc;
+
+        let store = crate::config::Store::new(std::env::temp_dir()).expect("store");
+        let server = ReverseWsServer::new(store, Stats::new());
+        let mut reg = ProtocolRegistry::new();
+        reg.register(Arc::new(OneBotAdapter::new(server)));
+
+        let resp = reg
+            .call(0, GET_CAPABILITIES_ACTION, Value::Null)
+            .await
+            .expect("builtin action must succeed");
+
+        assert_eq!(resp.status, "ok");
+        let arr = resp.data.as_array().expect("capabilities should be an array");
+        assert!(!arr.is_empty(), "至少应包含 OneBot 适配器");
+    }
+
+    /// 跨适配器一致性：**同一逻辑事件**经不同协议归一化后，
+    /// 插件依赖的关键字段必须同形同类型。
+    ///
+    /// 这是「插件无感」最直接的证明：插件只认这些字段，
+    /// 只要三个协议产出的结构一致，它就不需要知道自己跑在哪。
+    #[test]
+    fn adapters_produce_same_plugin_facing_shape() {
+        // Milky：群消息（群 123456 / 用户 999 / message_seq 777）
+        let milky_raw = serde_json::json!({
+            "time": 1_700_000_000i64,
+            "self_id": 10_000i64,
+            "event_type": "message_receive",
+            "data": {
+                "message_scene": "group",
+                "peer_id": 123_456i64,
+                "message_seq": 777i64,
+                "sender_id": 999i64,
+                "time": 1_700_000_000i64,
+                "segments": [
+                    {"type": "mention", "data": {"user_id": 10_000i64, "name": "bot"}},
+                    {"type": "text", "data": {"text": " 你好"}}
+                ],
+                "group": {"group_id": 123_456i64, "group_name": "测试群"},
+                "group_member": {
+                    "user_id": 999i64, "nickname": "小明", "card": "小明明",
+                    "role": "admin", "group_id": 123_456i64
+                }
+            }
+        });
+
+        // Satori：等价群消息（群 123456 / 用户 999 / message.id 700）
+        let satori_raw = serde_json::json!({
+            "id": 1,
+            "type": "message-created",
+            "platform": "test",
+            "self_id": 10_000i64,
+            "timestamp": 1_700_000_000_000i64,
+            "channel": {"id": "123456", "type": 0},
+            "user": {"id": "999", "name": "小明"},
+            "message": {
+                "id": "700",
+                "elements": [
+                    {"type": "at", "attrs": {"id": "10000"}},
+                    {"type": "text", "attrs": {"content": " 你好"}}
+                ]
+            }
+        });
+
+        let milky = crate::protocol::milky::translate::translate_event(&milky_raw, 10_000)
+            .expect("milky should translate");
+        let satori = crate::protocol::satori::translate::translate_event(&satori_raw, 10_000)
+            .expect("satori should translate");
+
+        for (name, ev) in [("milky", &milky), ("satori", &satori)] {
+            // 1) 事件判别：插件靠这两个字段决定怎么处理
+            assert_eq!(ev["post_type"], "message", "{name}: post_type");
+            assert_eq!(ev["message_type"], "group", "{name}: message_type");
+
+            // 2) 身份字段必须是整数（插件会直接当 i64 用）
+            assert!(ev["user_id"].is_i64(), "{name}: user_id 必须是整数");
+            assert!(ev["group_id"].is_i64(), "{name}: group_id 必须是整数");
+            assert!(ev["self_id"].is_i64(), "{name}: self_id 必须是整数");
+            assert_eq!(ev["self_id"], 10_000, "{name}: self_id 值");
+
+            // 3) CQ 码：query 插件的命令正则依赖它
+            let raw = ev["raw_message"].as_str().expect("raw_message 必须是字符串");
+            // 注意不能断言精确串：at 段可能附带 name= 等可选属性
+            // （Milky 实测为 `[CQ:at,name=bot,qq=10000]`），而插件正则匹配的是
+            // `\[CQ:at,[^\]]+\]` 这种「段整体」，所以只要求类型与号码都在即可。
+            assert!(raw.contains("[CQ:at,"), "{name}: raw_message 缺 at 段，实际 {raw}");
+            assert!(raw.contains("10000"), "{name}: raw_message 缺被 @ 的号码，实际 {raw}");
+
+            // 4) 去重键：缺了会导致同一条消息被重复处理
+            assert!(!ev["real_seq"].is_null(), "{name}: 缺 real_seq");
+        }
+
+        // 5) 同一逻辑事件的用户/群 id 必须一致
+        assert_eq!(milky["user_id"], satori["user_id"], "user_id 应一致");
+        assert_eq!(milky["group_id"], satori["group_id"], "group_id 应一致");
+    }
+
+    /// registry 聚合语义：`lookup_group_name` 与 `all_bots` 必须跨适配器聚合。
+    ///
+    /// 对应 `plan-registry-decoupling.md`：这两处曾经直连反向 WS，
+    /// 导致纯 Milky/Satori 部署下群名恒为空、bot 列表为空。
+    struct FakeAdapter {
+        kind: ProtocolKind,
+        bot_id: i64,
+        group: Option<(i64, String)>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtocolAdapter for FakeAdapter {
+        fn kind(&self) -> ProtocolKind {
+            self.kind
+        }
+        fn bot_ids(&self) -> Vec<i64> {
+            vec![self.bot_id]
+        }
+        async fn call(
+            &self,
+            _self_id: i64,
+            action: &str,
+            _params: Value,
+        ) -> anyhow::Result<ApiResponse> {
+            super::unsupported_action_response(action, "fake")
+                .pipe_ok()
+        }
+        async fn call_native(
+            &self,
+            _self_id: i64,
+            _action: &str,
+            _params: Value,
+        ) -> anyhow::Result<Value> {
+            Ok(Value::Null)
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::new(self.kind, &["group"])
+        }
+        fn group_name(&self, group_id: i64) -> Option<String> {
+            self.group
+                .as_ref()
+                .filter(|(id, _)| *id == group_id)
+                .map(|(_, name)| name.clone())
+        }
+        fn bots(&self) -> Vec<BotView> {
+            vec![BotView {
+                self_id: self.bot_id,
+                protocol: self.kind,
+                nickname: format!("bot-{}", self.bot_id),
+                ..Default::default()
+            }]
+        }
+    }
+
+    // 小工具：把 ApiResponse 包成 Ok（FakeAdapter::call 用）
+    trait PipeOk {
+        fn pipe_ok(self) -> anyhow::Result<ApiResponse>;
+    }
+    impl PipeOk for ApiResponse {
+        fn pipe_ok(self) -> anyhow::Result<ApiResponse> {
+            Ok(self)
+        }
+    }
+
+    #[test]
+    fn registry_aggregates_group_name_across_adapters() {
+        let mut reg = ProtocolRegistry::new();
+        // 只有第二个适配器知道这个群名 —— 聚合必须能找到
+        reg.register(std::sync::Arc::new(FakeAdapter {
+            kind: ProtocolKind::OneBot,
+            bot_id: 10001,
+            group: None,
+        }));
+        reg.register(std::sync::Arc::new(FakeAdapter {
+            kind: ProtocolKind::Milky,
+            bot_id: 20002,
+            group: Some((555, "测试群".to_string())),
+        }));
+
+        assert_eq!(reg.lookup_group_name(555), Some("测试群".to_string()));
+        assert_eq!(reg.lookup_group_name(999), None, "未知群应返回 None");
+    }
+
+    #[test]
+    fn registry_aggregates_bots_across_adapters() {
+        let mut reg = ProtocolRegistry::new();
+        reg.register(std::sync::Arc::new(FakeAdapter {
+            kind: ProtocolKind::OneBot,
+            bot_id: 10001,
+            group: None,
+        }));
+        reg.register(std::sync::Arc::new(FakeAdapter {
+            kind: ProtocolKind::Satori,
+            bot_id: 20002,
+            group: None,
+        }));
+
+        let bots = reg.all_bots();
+        assert_eq!(bots.len(), 2, "应聚合两个适配器的 bot");
+        let mut ids: Vec<i64> = bots.iter().map(|b| b.self_id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![10001, 20002]);
+        // 协议字段必须如实反映来源，供 WebUI 展示
+        assert!(bots.iter().any(|b| b.protocol == ProtocolKind::Satori));
+
+        let mut all_ids = reg.all_bot_ids();
+        all_ids.sort_unstable();
+        assert_eq!(all_ids, vec![10001, 20002], "all_bot_ids 应与 all_bots 一致");
+    }
+
+    #[test]
+    fn response_is_structured_failure_not_panic() {
+        let r = unsupported_action_response("set_group_card", "satori");
+        assert_eq!(r.status, "failed");
+        assert_eq!(r.retcode, UNSUPPORTED_ACTION_RETCODE);
+        assert!(r.msg.contains("set_group_card"));
+        assert!(r.msg.contains("satori"));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn protocol_kind_roundtrip() {
-        for kind in [ProtocolKind::OneBot, ProtocolKind::Milky, ProtocolKind::Satori] {
+        for kind in [
+            ProtocolKind::OneBot,
+            ProtocolKind::Milky,
+            ProtocolKind::Satori,
+            ProtocolKind::Connect,
+        ] {
             assert_eq!(ProtocolKind::parse(kind.as_str()), Some(kind));
         }
         assert_eq!(ProtocolKind::parse("OneBot11"), Some(ProtocolKind::OneBot));
@@ -279,12 +701,43 @@ mod tests {
             parse_native_action("native:onebot.get_group_list"),
             Some((ProtocolKind::OneBot, "get_group_list"))
         );
+        // Connect 的逃生门：必须能被识别，否则会静默降级成普通 action
+        assert_eq!(
+            parse_native_action("native:connect.health"),
+            Some((ProtocolKind::Connect, "health"))
+        );
+        assert_eq!(
+            parse_native_action("native:nyanyabotconnect.health"),
+            Some((ProtocolKind::Connect, "health"))
+        );
+
         // 普通 action 不受影响
         assert_eq!(parse_native_action("send_group_msg"), None);
         // 非法前缀/空 action
         assert_eq!(parse_native_action("native:unknown.foo"), None);
         assert_eq!(parse_native_action("native:milky."), None);
         assert_eq!(parse_native_action("native:milky"), None);
+    }
+
+    /// 防回归：任何 `native:<proto>.*` 的协议名都必须能被 `parse` 识别。
+    ///
+    /// 漏一个不报错，而是让 `parse_native_action` 返回 `None`，
+    /// 请求被静默降级成普通 action 路由到错误的适配器。
+    #[test]
+    fn every_protocol_kind_is_native_addressable() {
+        for kind in [
+            ProtocolKind::OneBot,
+            ProtocolKind::Milky,
+            ProtocolKind::Satori,
+            ProtocolKind::Connect,
+        ] {
+            let action = format!("native:{}.ping", kind.as_str());
+            assert_eq!(
+                parse_native_action(&action),
+                Some((kind, "ping")),
+                "protocol '{kind}' must be addressable via {action}"
+            );
+        }
     }
 
     #[test]

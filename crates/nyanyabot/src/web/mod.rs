@@ -416,18 +416,22 @@ async fn api_stats(State(state): State<Arc<WebInner>>) -> impl IntoResponse {
 }
 
 async fn api_bots(State(state): State<Arc<WebInner>>) -> impl IntoResponse {
-    let bots_raw = state.reverse_ws.get_bots();
+    // 聚合所有协议适配器的 bot，而不是只查反向 WS 的连接表：
+    // 纯 Milky / Satori / Connect 部署下反向 WS 没有任何连接，
+    // 旧实现会让面板显示「0 个机器人」，即使协议其实已连上。
+    let bot_views = state.protocols.all_bots();
     let mut total_groups = 0usize;
-    let bots: Vec<Value> = bots_raw
+    let bots: Vec<Value> = bot_views
         .into_iter()
         .map(|b| {
             total_groups += b.group_count;
             json!({
                 "self_id": b.self_id,
+                "protocol": b.protocol.as_str(),
                 "nickname": b.nickname,
-                "online": true,
+                "online": b.online,
                 "remote_addr": b.remote_addr,
-                "connected_at": b.connected_at.to_rfc3339(),
+                "connected_at": b.connected_at,
                 "group_count": b.group_count,
                 "groups": b.groups,
             })

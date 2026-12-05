@@ -7,9 +7,9 @@ use tracing::{debug, info, warn};
 
 use crate::config::Store;
 use crate::dedup::Deduper;
-use crate::onebot::reversews::Server as ReverseWsServer;
 use crate::plugin::Manager;
 use crate::pluginhost::PluginHost;
+use crate::protocol::ProtocolRegistry;
 use crate::stats::Stats;
 use crate::util::apply_overrides;
 
@@ -19,7 +19,12 @@ pub struct Dispatcher {
     stats: Arc<Stats>,
     host: Arc<PluginHost>,
     deduper: Option<Arc<dyn Deduper>>,
-    reverse_ws: Option<Arc<ReverseWsServer>>,
+    /// 多协议注册表。
+    ///
+    /// 早先这里直接持有 `ReverseWsServer`，导致自机过滤与群名解析只看得见
+    /// OneBot 反向 WS 的连接表。换成 registry 后，Milky / Satori / Connect
+    /// 部署下也能正确识别"哪些 id 是自己的"。
+    protocols: Arc<ProtocolRegistry>,
 }
 
 impl Dispatcher {
@@ -29,7 +34,7 @@ impl Dispatcher {
         stats: Arc<Stats>,
         host: Arc<PluginHost>,
         deduper: Option<Arc<dyn Deduper>>,
-        reverse_ws: Option<Arc<ReverseWsServer>>,
+        protocols: Arc<ProtocolRegistry>,
     ) -> Arc<Self> {
         Arc::new(Self {
             pm,
@@ -37,7 +42,7 @@ impl Dispatcher {
             stats,
             host,
             deduper,
-            reverse_ws,
+            protocols,
         })
     }
 
@@ -74,7 +79,7 @@ impl Dispatcher {
         }
 
         if post_type == "message" && message_type == "group" {
-            let group_name = resolve_group_name(&raw, self.reverse_ws.as_deref(), group_id);
+            let group_name = resolve_group_name(&raw, &self.protocols, group_id);
             let user_name = extract_user_display_name(&raw);
             let message_text = resolve_message_text(&raw, &content);
             let real_seq = get_real_seq_string(&raw);
@@ -177,14 +182,15 @@ impl Dispatcher {
             "dispatching message to command listeners"
         );
 
-        // Filter messages from connected bots (self/other bots)
-        if let Some(ws) = &self.reverse_ws {
-            let bot_ids = ws.get_bot_ids();
-            if bot_ids.contains(&user_id) {
-                self.stats.inc_filtered_self();
-                debug!(user_id, "filtered bot self/other-bot message for commands");
-                return;
-            }
+        // 过滤机器人自己 / 其它机器人发出的消息。
+        //
+        // 必须查注册表聚合的全部 bot id，而不是只查反向 WS 的连接表：
+        // 纯 Milky / Satori / Connect 部署下反向 WS 没有任何连接，
+        // 旧实现会因此完全跳过过滤，机器人把自己的消息当成命令执行，形成回环。
+        if self.protocols.all_bot_ids().contains(&user_id) {
+            self.stats.inc_filtered_self();
+            debug!(user_id, "filtered bot self/other-bot message for commands");
+            return;
         }
 
         let raw_message = get_string(&raw, "raw_message");
@@ -445,14 +451,12 @@ fn resolve_message_text(raw: &Value, content: &str) -> String {
     }
 }
 
-fn resolve_group_name(raw: &Value, reverse_ws: Option<&ReverseWsServer>, group_id: i64) -> String {
+fn resolve_group_name(raw: &Value, protocols: &ProtocolRegistry, group_id: i64) -> String {
     let from_event = get_string(raw, "group_name");
     if !from_event.trim().is_empty() {
         return from_event;
     }
-    reverse_ws
-        .and_then(|ws| ws.lookup_group_name(group_id))
-        .unwrap_or_default()
+    protocols.lookup_group_name(group_id).unwrap_or_default()
 }
 
 /// Align with Go computeEventKeys / designs §5:
@@ -655,9 +659,12 @@ mod tests {
     #[test]
     fn group_name_from_event_without_ws() {
         assert_eq!(
-            resolve_group_name(&json!({"group_name": "G1"}), None, 1),
+            resolve_group_name(&json!({"group_name": "G1"}), &ProtocolRegistry::new(), 1),
             "G1"
         );
-        assert_eq!(resolve_group_name(&json!({}), None, 1), "");
+        assert_eq!(
+            resolve_group_name(&json!({}), &ProtocolRegistry::new(), 1),
+            ""
+        );
     }
 }

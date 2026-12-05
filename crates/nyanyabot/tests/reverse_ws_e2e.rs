@@ -136,13 +136,20 @@ async fn reverse_ws_login_event_dispatch_and_hot_reload() {
     host.load_exec(&echo_bin).await.unwrap();
 
     let onebot = ReverseWsServer::new(store.clone(), stats.clone());
+    let protocols = {
+        let mut registry = nyanyabot::protocol::ProtocolRegistry::new();
+        registry.register(std::sync::Arc::new(
+            nyanyabot::protocol::onebot::OneBotAdapter::new(onebot.clone()),
+        ));
+        std::sync::Arc::new(registry)
+    };
     let dispatcher = Dispatcher::new(
         pm.clone(),
         store.clone(),
         stats.clone(),
         host.clone(),
         None,
-        Some(onebot.clone()),
+        protocols,
     );
     let disp = dispatcher.clone();
     onebot.set_handler(move |event: Value| {

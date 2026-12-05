@@ -23,8 +23,6 @@ use crate::config::Store;
 use crate::onebot::ob11::{ApiRequest, ApiResponse};
 use crate::stats::Stats;
 
-pub type EventHandler = Arc<dyn Fn(Value) + Send + Sync>;
-
 #[derive(Clone, Debug, Serialize)]
 pub struct Group {
     pub group_id: i64,
@@ -90,9 +88,8 @@ impl Session {
 pub struct Server {
     store: Arc<Store>,
     stats: Arc<Stats>,
-    handler: Arc<RwLock<Option<EventHandler>>>,
+    handler: Arc<RwLock<Option<crate::protocol::EventSink>>>,
     sessions: Arc<RwLock<HashMap<i64, Arc<Session>>>>,
-    default_bot: Arc<RwLock<Option<i64>>>,
     shutdown: Arc<tokio::sync::Notify>,
 }
 
@@ -103,7 +100,6 @@ impl Server {
             stats,
             handler: Arc::new(RwLock::new(None)),
             sessions: Arc::new(RwLock::new(HashMap::new())),
-            default_bot: Arc::new(RwLock::new(None)),
             shutdown: Arc::new(tokio::sync::Notify::new()),
         })
     }
@@ -476,12 +472,6 @@ async fn handle_socket(server: Arc<Server>, socket: WebSocket, remote: String) {
         );
         old.close("replaced by new connection");
     }
-    {
-        let mut def = server.default_bot.write();
-        if def.is_none() {
-            *def = Some(user_id);
-        }
-    }
     info!(self_id = user_id, %nickname, "bot identified");
 
     let _ = reader.await;
@@ -497,12 +487,6 @@ async fn handle_socket(server: Arc<Server>, socket: WebSocket, remote: String) {
             .unwrap_or(false);
         if should_remove {
             map.remove(&user_id);
-        }
-    }
-    {
-        let mut def = server.default_bot.write();
-        if *def == Some(user_id) && server.sessions.read().get(&user_id).is_none() {
-            *def = server.sessions.read().keys().next().copied();
         }
     }
     info!(self_id = user_id, "bot disconnected");

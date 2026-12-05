@@ -316,7 +316,14 @@ impl ProtocolAdapter for SatoriAdapter {
     }
 
     async fn call(&self, _self_id: i64, action: &str, params: Value) -> Result<ApiResponse> {
-        let (method, body) = translate::translate_action(action, &params)?;
+        let (method, body) = match translate::translate_action(action, &params) {
+            Ok(v) => v,
+            // 协议不支持：归一化成结构化失败，而不是抛 Err 变成 gRPC 异常
+            Err(err) if super::is_unsupported_action(&err) => {
+                return Ok(super::unsupported_action_response(action, "satori"));
+            }
+            Err(err) => return Err(err),
+        };
         let body = self.materialize_channel(method.as_str(), body).await?;
         let mut response = self.api.call(&method, body).await?;
         // 成功响应才造型：失败响应的 `data` 通常是 null，造零会让插件误判成功。
@@ -346,6 +353,33 @@ impl ProtocolAdapter for SatoriAdapter {
 
     fn capabilities(&self) -> Capabilities {
         self.caps.clone()
+    }
+}
+
+#[cfg(test)]
+mod unsupported_action_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 与 Milky 对齐：不支持的 action 返回结构化失败，而不是 Err。
+    #[tokio::test]
+    async fn unsupported_action_returns_structured_failure() {
+        let adapter = SatoriAdapter::new(&SatoriSettings {
+            endpoint: "http://127.0.0.1:1".to_string(),
+            platform: "test".to_string(),
+            self_id: "1".to_string(),
+            access_token: String::new(),
+            ..Default::default()
+        });
+
+        let resp = adapter
+            .call(1, "definitely_not_an_action", json!({}))
+            .await
+            .expect("不支持的 action 不应产生 Err");
+
+        assert_eq!(resp.status, "failed");
+        assert_eq!(resp.retcode, crate::protocol::UNSUPPORTED_ACTION_RETCODE);
+        assert!(resp.msg.contains("definitely_not_an_action"));
     }
 }
 
@@ -417,11 +451,22 @@ mod tests {
     #[tokio::test]
     async fn unsupported_action_fails_before_network() {
         let adapter = SatoriAdapter::new(&settings("http://127.0.0.1:1", "10001"));
-        let err = adapter
+
+        // 刻意指向 127.0.0.1:1（必然连不上）：若实现先去访问网络，这里会得到
+        // 传输错误而不是「不支持」的结论。返回 Ok(failed) 即证明它在触网前就失败了。
+        //
+        // 之所以断言 `Ok` 而不是 `Err`：插件侧拿到 `Err` 会被宿主转成
+        // gRPC `Status::internal`，与 OneBot 的结构化 `{"status":"failed"}`
+        // 不一致 —— 那会让插件感知到底层协议，违背「插件无感」。
+        let resp = adapter
             .call(10001, "set_group_card", json!({"group_id": 1, "user_id": 2, "card": "x"}))
             .await
-            .expect_err("must fail");
-        assert!(err.to_string().contains("set_group_card"));
+            .expect("协议不支持应返回结构化失败，而非 Err");
+
+        assert_eq!(resp.status, "failed");
+        assert_eq!(resp.retcode, crate::protocol::UNSUPPORTED_ACTION_RETCODE);
+        assert!(resp.msg.contains("set_group_card"));
+        assert!(resp.msg.contains("satori"));
     }
 
     #[tokio::test]
