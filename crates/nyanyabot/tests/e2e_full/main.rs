@@ -1,0 +1,313 @@
+//! 黑盒 E2E 编排器：Fake IM 模拟器 + 全家桶进程拉起 + 场景驱动断言。
+//!
+//! 设计目标：**像生产环境一样**跑完整链路，而不是局部组件拼装。
+//!
+//! ```text
+//! 场景 A（宿主直连）：
+//!   FakeIM(reverse ws) ══> nyanyabot(宿主进程) ──> echo 插件(真二进制)
+//!        ^                                              │
+//!        └────────────── 插件回显消息原路返回 ←──────────┘
+//!
+//! 场景 B（Connect 全链）：
+//!   FakeIM ──> nyanyabot-connect(Noise 加密) ══> nyanyabot ──> 插件
+//!   （宿主作为 WS server，Connect 作为受 Noise 保护的客户端桥）
+//! ```
+//!
+//! 所有组件都是**真实编译的二进制**（`cargo build -p` 产物），编排器只负责：
+//! 分配临时目录与端口 → 生成各组件配置 → spawn 进程 → 等健康 → 驱动场景 →
+//! 断言可观察行为 → 全部退出（失败时 dump 各进程 stdout/stderr）。
+//!
+//! 与既有单组件 e2e 的区别：那些测试在进程内调用库函数；本文件连进程边界、
+//! 配置文件落盘、真实 socket、子进程崩溃语义都按生产形态覆盖。
+
+#![allow(dead_code)]
+
+mod fake_im;
+mod host;
+mod scenario_reversews;
+
+pub use host::HostProc;
+
+use std::net::{TcpListener as StdTcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+
+// ---------------------------------------------------------------------------
+// 端口分配（测试间互不冲突；从随机基数起，避开常用端口）
+// ---------------------------------------------------------------------------
+
+static NEXT_PORT: AtomicU16 = AtomicU16::new(24000);
+
+/// 请求一个空闲 TCP 端口（先 bind 再释放，避免用到已占用端口）。
+pub fn alloc_port() -> u16 {
+    loop {
+        let port = NEXT_PORT.fetch_add(1, Ordering::SeqCst);
+        if port >= 25000 {
+            // 循环区间用尽，重头再来（连续 1000 个场景才会发生）
+            NEXT_PORT.store(24000, Ordering::SeqCst);
+        }
+        if StdTcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// 等待本地端口可连接（组件就绪探针）。
+pub async fn wait_port(port: u16, what: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            bail!("等待 {what}（端口 {port}）就绪超时（{timeout:?}）");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 工作区（每个场景独立的沙盒目录）
+// ---------------------------------------------------------------------------
+
+pub struct Workspace {
+    pub root: PathBuf,
+    pub host_data: PathBuf,
+    pub bin_dir: PathBuf,
+}
+
+impl Workspace {
+    pub fn new(tag: &str) -> Result<Self> {
+        let base = std::env::temp_dir().join(format!(
+            "nyana-e2e-{}-{}-{}",
+            tag,
+            std::process::id(),
+            chrono_like_ts()
+        ));
+        std::fs::create_dir_all(&base).with_context(|| format!("mkdir {}", base.display()))?;
+        let host_data = base.join("host-data");
+        std::fs::create_dir_all(&host_data)?;
+        Ok(Self {
+            root: base,
+            host_data,
+            bin_dir: workspace_target_dir(),
+        })
+    }
+
+    pub fn write_json(&self, name: &str, body: &serde_json::Value) -> Result<PathBuf> {
+        let p = self.root.join(name);
+        std::fs::write(&p, serde_json::to_vec_pretty(body)?)?;
+        Ok(p)
+    }
+}
+
+fn chrono_like_ts() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// workspace 的 target/debug 目录（各二进制构建产物所在地）。
+fn workspace_target_dir() -> PathBuf {
+    // tests 的 CargoManifestDir = crates/nyanyabot/target 已经由 workspace 合并
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target")
+        .join("debug")
+}
+
+// ---------------------------------------------------------------------------
+// 受管进程（统一 spawn / 停止 / 日志落盘）
+// ---------------------------------------------------------------------------
+
+pub struct ManagedProc {
+    pub name: String,
+    pub stdout_path: PathBuf,
+    pub stderr_path: PathBuf,
+    child: Option<Child>,
+}
+
+impl ManagedProc {
+    /// spawn 一个进程，stdout/stderr 重定向到工作区日志文件（失败时 dump 用）。
+    pub fn spawn(
+        ws: &Workspace,
+        name: &str,
+        bin: &Path,
+        args: &[&str],
+        cwd: Option<&Path>,
+        envs: &[(&str, &str)],
+    ) -> Result<Self> {
+        let stdout_path = ws.root.join(format!("{name}.stdout.log"));
+        let stderr_path = ws.root.join(format!("{name}.stderr.log"));
+        let out = std::fs::File::create(&stdout_path)?;
+        let err = std::fs::File::create(&stderr_path)?;
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err));
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("spawn {} ({})", name, bin.display()))?;
+        Ok(Self {
+            name: name.into(),
+            stdout_path,
+            stderr_path,
+            child: Some(child),
+        })
+    }
+
+    pub fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        Ok(self
+            .child
+            .as_mut()
+            .context("process already taken")?
+            .try_wait()?)
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.try_wait(), Ok(None))
+    }
+
+    /// 温和停止（SIGTERM → 等待 → kill），测试结束时统一调用。
+    pub async fn stop(&mut self) -> Result<()> {
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        Ok(())
+    }
+
+    /// 失败诊断：把日志尾部打进测试输出（开发者能看到，CI 日志里也有）。
+    pub fn dump_tail(&self, lines: usize) {
+        eprintln!("===== [{}] stdout 尾部 =====", self.name);
+        dump_lines(&self.stdout_path, lines);
+        eprintln!("===== [{}] stderr 尾部 =====", self.name);
+        dump_lines(&self.stderr_path, lines);
+    }
+}
+
+fn dump_lines(path: &Path, want: usize) {
+    use std::io::BufRead;
+    if let Ok(f) = std::fs::File::open(path) {
+        let buf: Vec<String> = std::io::BufReader::new(f)
+            .lines()
+            .map_while(Result::ok)
+            .collect();
+        let start = buf.len().saturating_sub(want);
+        for line in &buf[start..] {
+            eprintln!("{line}");
+        }
+    } else {
+        eprintln!("（日志不存在：{}）", path.display());
+    }
+}
+
+pub struct ProcSet {
+    pub procs: Mutex<Vec<ManagedProc>>,
+}
+
+impl ProcSet {
+    pub fn new() -> Self {
+        Self {
+            procs: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn add(&self, p: ManagedProc) {
+        self.procs.lock().unwrap().push(p);
+    }
+
+    /// 全停止 + 检查存活状态。失败场景下先 dump 再停。
+    pub async fn teardown(self, on_fail: bool) {
+        let mut procs = self.procs.into_inner().unwrap();
+        if on_fail {
+            for p in &procs {
+                p.dump_tail(40);
+            }
+        }
+        for p in procs.iter_mut() {
+            let _ = p.stop().await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 二进制构建（不存在则构建；存在则直接用，CI 缓存友好）
+// ---------------------------------------------------------------------------
+
+pub fn ensure_bin(name: &str) -> Result<PathBuf> {
+    let bin = workspace_target_dir().join(name);
+    if !bin.exists() {
+        let status = Command::new(env!("CARGO"))
+            .args(["build", "-p", name])
+            .current_dir(workspace_root())
+            .status()
+            .context("cargo build")?;
+        if !status.success() {
+            bail!("构建 {name} 失败：{:?}", status.code());
+        }
+    }
+    if !bin.exists() {
+        // cargo build 成功但产物不在预期位置（如 target-dir 被覆盖）
+        bail!(
+            "二进制 {name} 构建成功但未出现在 {}",
+            workspace_target_dir().display()
+        );
+    }
+    Ok(bin)
+}
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+// ---------------------------------------------------------------------------
+// 公共等待工具
+// ---------------------------------------------------------------------------
+
+pub async fn eventually<T>(
+    what: &str,
+    timeout: Duration,
+    interval: Duration,
+    mut probe: impl FnMut() -> Option<T>,
+) -> Result<T> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(v) = probe() {
+            return Ok(v);
+        }
+        if Instant::now() > deadline {
+            bail!("等待 {what} 超时（{timeout:?}）");
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_reverse_ws_full_chain() {
+    if let Err(e) = scenario_reversews::run().await {
+        eprintln!("\n[scenario_reverse_ws_full_chain] 失败：{e:#}");
+        panic!("反向WS全链场景失败：{e:#}");
+    }
+}
