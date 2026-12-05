@@ -87,6 +87,26 @@ FAILED_TOTAL=$(echo "$TEST_OUTPUT" | grep -E "^test result" | awk -F'[ ;]' '{f+=
 [[ $FAILED_TOTAL -eq 0 ]] || fail "宿主测试有 $FAILED_TOTAL 个失败"
 log "宿主全部通过：$PASSED 个测试（含集成 e2e）"
 
+# ---------- 第 3.5 层：生产环境黑盒 E2E（tests/e2e_full） ----------
+# 真实进程全链路：宿主 + Connect + 插件二进制 + FakeIM 模拟器。
+# 串行锁内部保证（约 35-60s）；PG 落库场景读 $NYANYABOT_TEST_DATABASE_URI，
+# 不可达时优雅跳过（CI 有 Postgres service 时真跑）。
+log "── [3.5/4] 生产环境黑盒 E2E（e2e_full：12 场景）"
+cd "$HOST_DIR"
+set +e
+E2E_OUTPUT=$("$CARGO" test -p nyanyabot --test e2e_full 2>&1)
+E2E_STATUS=$?
+set -e
+echo "$E2E_OUTPUT" | grep -E "^test scenario|^test result: (ok|FAILED)" || true
+# 注意：脚本 set -euo pipefail —— grep 无匹配 rc=1 会经 pipefail 杀死整条
+# 管道再触发 set -e 静默退出。子 shell 分组 + || true 归零返回码。
+E2E_FAILED=$(echo "$E2E_OUTPUT" | { grep -E "^test result: FAILED" || true; } | awk -F'[ ;]' '{f+=$6} END{print f+0}')
+E2E_PASSED=$(echo "$E2E_OUTPUT" | grep -E "^test result" | awk -F'[ ;]' '{p+=$4} END{print p+0}')
+[[ $E2E_STATUS -eq 0 ]] || fail "e2e_full 退出码非零（$E2E_STATUS）——输出尾部见上"
+[[ $E2E_FAILED -eq 0 ]] || fail "e2e_full 有 $E2E_FAILED 个场景失败"
+log "e2e_full 全部通过：$E2E_PASSED 个场景"
+PASSED=$((PASSED + E2E_PASSED))
+
 # ---------- 第 4 层：Connect 侧测试 ----------
 if [[ -n "$CONNECT_DIR" ]]; then
     log "── [4/4] Connect cargo test（单元 + dual_process_e2e）"
