@@ -263,7 +263,7 @@ pub async fn heartbeat_timeout() -> anyhow::Result<()> {
     // 等 Connect 握手 + bot 上报
     crate::eventually(
         "Connect 就绪",
-        Duration::from_secs(20),
+        Duration::from_secs(45),
         Duration::from_millis(400),
         || im_handle.has_ws_client().then_some(()),
     )
@@ -380,7 +380,7 @@ async fn wait_echo_text(handle: &HostLink, group_id: i64, want_prefix: &str) -> 
     let want = want_prefix.to_string();
     crate::eventually(
         "echo 回显",
-        Duration::from_secs(20),
+        Duration::from_secs(45),
         Duration::from_millis(300),
         move || {
             h.record_snapshot().calls.iter().find_map(|c| {

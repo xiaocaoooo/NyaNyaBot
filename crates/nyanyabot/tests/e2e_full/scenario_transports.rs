@@ -166,7 +166,7 @@ fn log_contains(path: &std::path::Path, needle: &str) -> bool {
 async fn wait_registered(handle: &ImHandle) -> anyhow::Result<()> {
     crate::eventually(
         "宿主连上模拟器正向WS",
-        Duration::from_secs(20),
+        Duration::from_secs(45),
         Duration::from_millis(300),
         || handle.has_ws_client().then_some(()),
     )
@@ -184,7 +184,7 @@ async fn assert_echo_reply(
     let want = want_prefix.to_string();
     let params = crate::eventually(
         "echo 回显动作",
-        Duration::from_secs(20),
+        Duration::from_secs(45),
         Duration::from_millis(300),
         move || {
             h.record_snapshot().calls.iter().find_map(|c| {

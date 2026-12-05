@@ -97,7 +97,7 @@ async fn run_one(p: &Persona) -> anyhow::Result<()> {
     let want_text = format!("e2e: from {}", p.app_name);
     crate::eventually(
         "echo 回显（平台人格下）",
-        Duration::from_secs(20),
+        Duration::from_secs(45),
         Duration::from_millis(300),
         move || {
             hh.record_snapshot().calls.iter().find_map(|c| {

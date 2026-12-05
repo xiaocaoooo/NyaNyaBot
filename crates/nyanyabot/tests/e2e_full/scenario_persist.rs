@@ -158,7 +158,9 @@ pub async fn persist_pg() -> anyhow::Result<()> {
         "SELECT raw_message FROM group_message_logs WHERE group_id = $1 AND real_seq = $2",
     )
     .bind(group_id)
-    .bind((n - 1).to_string())
+    // 事件 seq 是 700_000 + i（见上方连发循环）——绑定点曾错绑 i 本身，
+    // 本地 PG 跳过时永远不会暴露（CI 真跑 PG 才现形）。
+    .bind((700_000 + (n as i64 - 1)).to_string())
     .fetch_optional(&pool)
     .await?;
     anyhow::ensure!(

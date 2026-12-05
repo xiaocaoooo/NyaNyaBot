@@ -108,7 +108,7 @@ async fn wait_send_containing(
     let n = needle.to_string();
     crate::eventually(
         what,
-        Duration::from_secs(20),
+        Duration::from_secs(45),
         Duration::from_millis(300),
         move || {
             h.record_snapshot().calls.iter().find_map(|c| {

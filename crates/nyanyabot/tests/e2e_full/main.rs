@@ -312,15 +312,37 @@ pub fn ensure_external_bin(repo_dir: &str, bin_name: &str) -> Result<PathBuf> {
         "外部仓库不存在：{}",
         dir.display()
     );
-    let status = Command::new(env!("CARGO"))
-        .arg("build")
+    // 用 --message-format=json 拿「真实产物路径」——cargo 可能因环境里的
+    // CARGO_TARGET_DIR / workspaces 布局把产物放到别处，猜路径在 CI 上
+    // 翻过车（构建成功但预期路径没有文件）。
+    let out = Command::new(env!("CARGO"))
+        .args(["build", "--bin", bin_name, "--message-format=json"])
         .current_dir(&dir)
-        .status()
+        .output()
         .with_context(|| format!("cargo build in {}", dir.display()))?;
-    if !status.success() {
-        bail!("构建 {bin_name} 失败（{}）", dir.display());
+    if !out.status.success() {
+        bail!(
+            "构建 {bin_name} 失败（{}）：{}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
-    let bin = dir.join("target").join("debug").join(bin_name);
+    // JSON lines 里找 compiler-artifact 的 executable 字段
+    let mut found: Option<PathBuf> = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            if v.get("reason").and_then(|r| r.as_str()) == Some("compiler-artifact")
+                && v.get("target").and_then(|t| t.get("name")).and_then(|n| n.as_str())
+                    == Some(bin_name)
+            {
+                if let Some(exe) = v.get("executable").and_then(|e| e.as_str()) {
+                    found = Some(PathBuf::from(exe));
+                    break;
+                }
+            }
+        }
+    }
+    let bin = found.unwrap_or_else(|| dir.join("target").join("debug").join(bin_name));
     anyhow::ensure!(bin.exists(), "二进制未出现在 {}", bin.display());
     Ok(bin)
 }

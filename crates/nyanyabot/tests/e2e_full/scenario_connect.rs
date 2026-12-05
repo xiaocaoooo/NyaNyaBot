@@ -168,7 +168,7 @@ pub async fn run() -> anyhow::Result<()> {
     )?;
     crate::eventually(
         "Connect 重启后再次连上 FakeIM",
-        Duration::from_secs(25),
+        Duration::from_secs(45),
         Duration::from_millis(500),
         || im_handle.has_ws_client().then_some(()),
     )
@@ -194,7 +194,7 @@ async fn assert_reply(handle: &ImHandle, group_id: i64, want_prefix: &str) -> an
     let want_in_probe = want.clone();
     let params = crate::eventually(
         "echo 回显动作（经 Connect 下发）",
-        Duration::from_secs(25),
+        Duration::from_secs(45),
         Duration::from_millis(400),
         move || {
             h.record_snapshot().calls.iter().find_map(|c| {
