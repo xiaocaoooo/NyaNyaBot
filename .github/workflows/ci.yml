@@ -34,7 +34,7 @@ jobs:
         # 用 sed 改写相对路径后，Cargo.lock 会随同一路径依赖重解析，不影响本地。
         run: |
           grep -n 'nyanyabot-connect' crates/nyanyabot/Cargo.toml
-          sed -i 's|path = "../../../NyaNyaBotConnect"|path = "NyaNyaBotConnect"|' crates/nyanyabot/Cargo.toml
+          sed -i 's|path = "../../../NyaNyaBotConnect"|path = "../../NyaNyaBotConnect"|' crates/nyanyabot/Cargo.toml
           grep -n 'nyanyabot-connect' crates/nyanyabot/Cargo.toml
 
       - name: 安装 Rust 工具链
