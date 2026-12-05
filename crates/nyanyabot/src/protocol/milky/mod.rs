@@ -246,10 +246,7 @@ mod tests {
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
         tokio::spawn(async move {
-            let app = Router::new().route(
-                &path,
-                post(move || async move { axum::Json(payload) }),
-            );
+            let app = Router::new().route(&path, post(move || async move { axum::Json(payload) }));
             let _ = axum::serve(listener, app).await;
         });
         format!("http://{addr}")
@@ -284,7 +281,10 @@ mod tests {
         // 宿主（app.rs 的群名补全）读的就是 `data.group_name`。
         assert_eq!(resp.data["group_name"], json!("测试群"));
         assert_eq!(resp.data["member_count"], json!(5));
-        assert!(resp.data.get("group").is_none(), "wrapper must be flattened");
+        assert!(
+            resp.data.get("group").is_none(),
+            "wrapper must be flattened"
+        );
     }
 
     #[tokio::test]

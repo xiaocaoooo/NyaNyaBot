@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use axum::Router;
-use axum::extract::{RawQuery, State};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -247,7 +247,9 @@ fn check_access_token(
                 Some(kv) => kv,
                 None => continue,
             };
-            if key == "access_token" && nyanyabot_connect::shared::constant_time_eq(&percent_decode(value), expected) {
+            if key == "access_token"
+                && nyanyabot_connect::shared::constant_time_eq(&percent_decode(value), expected)
+            {
                 return Ok(());
             }
         }
@@ -599,18 +601,24 @@ mod tests {
     #[test]
     fn access_token_via_query_param() {
         // 直接命中
-        assert!(check_access_token("s3cret", &HeaderMap::new(), Some("access_token=s3cret")).is_ok());
+        assert!(
+            check_access_token("s3cret", &HeaderMap::new(), Some("access_token=s3cret")).is_ok()
+        );
         // 与其他参数混排
         assert!(
-            check_access_token("s3cret", &HeaderMap::new(), Some("foo=1&access_token=s3cret"))
-                .is_ok()
+            check_access_token(
+                "s3cret",
+                &HeaderMap::new(),
+                Some("foo=1&access_token=s3cret")
+            )
+            .is_ok()
         );
         // 百分号编码
-        assert!(
-            check_access_token("a b", &HeaderMap::new(), Some("access_token=a%20b")).is_ok()
-        );
+        assert!(check_access_token("a b", &HeaderMap::new(), Some("access_token=a%20b")).is_ok());
         // 错误令牌
-        assert!(check_access_token("s3cret", &HeaderMap::new(), Some("access_token=nope")).is_err());
+        assert!(
+            check_access_token("s3cret", &HeaderMap::new(), Some("access_token=nope")).is_err()
+        );
         // 完全没有凭据
         assert!(check_access_token("s3cret", &HeaderMap::new(), None).is_err());
     }
@@ -669,8 +677,12 @@ mod tests {
     #[test]
     fn access_token_ignores_unrelated_query_keys() {
         assert!(
-            check_access_token("s3cret", &HeaderMap::new(), Some("access_token=s3cret&foo=bar"))
-                .is_ok()
+            check_access_token(
+                "s3cret",
+                &HeaderMap::new(),
+                Some("access_token=s3cret&foo=bar")
+            )
+            .is_ok()
         );
         // 键名相近但不是 access_token 不应误命中
         assert!(

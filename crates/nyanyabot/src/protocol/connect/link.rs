@@ -25,15 +25,15 @@
 //! ```
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use nyanyabot_connect::crypto::{Handshake, Transport};
 use nyanyabot_connect::protocol::{BotDescriptor, ControlOp, Message, PROTOCOL_VERSION};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{RwLock, mpsc, oneshot};
 use tracing::{debug, warn};
 
 use super::frame::{MAX_FRAME, decode_frame, encode_frame};
@@ -262,7 +262,14 @@ where
             let message = Message::decode(&plaintext).context("connect: decode message")?;
 
             // 分片先进重组器；未收齐则继续读
-            let message = if let Message::Frag { msg_id, seq, total, data, .. } = message {
+            let message = if let Message::Frag {
+                msg_id,
+                seq,
+                total,
+                data,
+                ..
+            } = message
+            {
                 match reassembler.push(&msg_id, seq, total, &data) {
                     Ok(Some(whole)) => whole,
                     Ok(None) => continue,
@@ -316,7 +323,9 @@ async fn dispatch_inbound(
             }
         }
         Message::Event { event, .. } => sink(event),
-        Message::Control { op, bots, reason, .. } => match op {
+        Message::Control {
+            op, bots, reason, ..
+        } => match op {
             ControlOp::Hello => {
                 let ids: Vec<i64> = bots
                     .unwrap_or_default()
@@ -345,7 +354,10 @@ async fn dispatch_inbound(
                 debug!("connect: rekey requested (handled by upper layer)");
             }
             ControlOp::Bye => {
-                debug!(reason = reason.as_deref().unwrap_or(""), "connect: peer said bye");
+                debug!(
+                    reason = reason.as_deref().unwrap_or(""),
+                    "connect: peer said bye"
+                );
             }
         },
         Message::Call { .. } => {
@@ -371,8 +383,8 @@ where
 {
     while let Some(message) = rx.recv().await {
         // 超过 Noise 单帧上限的消息必须先分片，否则 seal 必然失败
-        for piece in nyanyabot_connect::fragment::fragment(&message)
-            .context("connect: fragment message")?
+        for piece in
+            nyanyabot_connect::fragment::fragment(&message).context("connect: fragment message")?
         {
             let plaintext = piece.encode().context("connect: encode message")?;
 
@@ -430,7 +442,10 @@ where
         bail!("connect: handshake message too large");
     }
     let mut m1 = vec![0u8; m1_len];
-    stream.read_exact(&mut m1).await.context("connect: read m1")?;
+    stream
+        .read_exact(&mut m1)
+        .await
+        .context("connect: read m1")?;
     handshake.read(&m1).context("connect: handshake read m1")?;
 
     // m2
@@ -473,10 +488,10 @@ fn request_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use nyanyabot_connect::crypto::generate_keypair;
     use nyanyabot_connect::protocol::{ControlOp as COp, Message as Msg, reply_ok};
     use serde_json::json;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
@@ -523,7 +538,10 @@ mod tests {
             .expect("m1 len");
         client_stream.write_all(&m1).await.expect("m1 body");
         let mut len_buf = [0u8; 4];
-        client_stream.read_exact(&mut len_buf).await.expect("m2 len");
+        client_stream
+            .read_exact(&mut len_buf)
+            .await
+            .expect("m2 len");
         let mut m2 = vec![0u8; u32::from_be_bytes(len_buf) as usize];
         client_stream.read_exact(&mut m2).await.expect("m2");
         init.read(&m2).expect("read m2");
@@ -596,7 +614,10 @@ mod tests {
             .expect("m1 len");
         client_stream.write_all(&m1).await.expect("m1 body");
         let mut len_buf = [0u8; 4];
-        client_stream.read_exact(&mut len_buf).await.expect("m2 len");
+        client_stream
+            .read_exact(&mut len_buf)
+            .await
+            .expect("m2 len");
         let mut m2 = vec![0u8; u32::from_be_bytes(len_buf) as usize];
         client_stream.read_exact(&mut m2).await.expect("m2");
         init.read(&m2).expect("read m2");
@@ -648,7 +669,10 @@ mod tests {
         .expect("pong timeout")
         .expect("read len");
         let mut cipher = vec![0u8; u32::from_be_bytes(len_buf) as usize];
-        client_stream.read_exact(&mut cipher).await.expect("read body");
+        client_stream
+            .read_exact(&mut cipher)
+            .await
+            .expect("read body");
         let plain = ct.open(&cipher).expect("open");
         let reply = Msg::decode(&plain).expect("decode");
         match reply {
@@ -726,7 +750,11 @@ mod tests {
             "raw_message": "[CQ:at,qq=10001] 你好",
             "real_seq": 3
         });
-        let ev_msg = Msg::Event { v: 1, self_id: 10001, event: ev.clone() };
+        let ev_msg = Msg::Event {
+            v: 1,
+            self_id: 10001,
+            event: ev.clone(),
+        };
         send_encrypted(&mut client, &mut ct, &ev_msg).await;
 
         let got = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
@@ -768,7 +796,12 @@ mod tests {
         // ---- ③ 宿主发起 call，应拿到客户端回的 reply ----
         let resp = tokio::time::timeout(
             Duration::from_secs(3),
-            link.call(10001, "send_group_msg", json!({"group_id": 42}), Duration::from_secs(2)),
+            link.call(
+                10001,
+                "send_group_msg",
+                json!({"group_id": 42}),
+                Duration::from_secs(2),
+            ),
         )
         .await
         .expect("call outer timeout")

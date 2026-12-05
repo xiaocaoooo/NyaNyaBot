@@ -120,7 +120,14 @@ impl SatoriAdapter {
             caps: Capabilities::new(
                 ProtocolKind::Satori,
                 // 注意：没有 temp / forward / file_upload —— Satori 协议里不存在。
-                &["group", "private", "guild", "channel", "reaction", "native_api"],
+                &[
+                    "group",
+                    "private",
+                    "guild",
+                    "channel",
+                    "reaction",
+                    "native_api",
+                ],
             ),
         }
     }
@@ -152,7 +159,8 @@ impl SatoriAdapter {
         let Some(user_id) = body.get("user_id").cloned() else {
             return Ok(Value::Object(body));
         };
-        if user_id.is_null() || nyanyabot_connect::satori_translate::js_string(&user_id).is_empty() {
+        if user_id.is_null() || nyanyabot_connect::satori_translate::js_string(&user_id).is_empty()
+        {
             bail!("satori: send_private_msg requires a non-empty user_id");
         }
         let user_id_text = nyanyabot_connect::satori_translate::js_string(&user_id);
@@ -271,7 +279,8 @@ impl SatoriAdapter {
                     if let Some(event_sn) = body.get("sn").and_then(Value::as_i64) {
                         *sn = event_sn;
                     }
-                    match nyanyabot_connect::satori_translate::translate_event(&body, self.self_id) {
+                    match nyanyabot_connect::satori_translate::translate_event(&body, self.self_id)
+                    {
                         Some(event) => sink(event),
                         None => debug!(event = %body, "satori: dropped non-object event body"),
                     }
@@ -314,14 +323,15 @@ impl ProtocolAdapter for SatoriAdapter {
     }
 
     async fn call(&self, _self_id: i64, action: &str, params: Value) -> Result<ApiResponse> {
-        let (method, body) = match nyanyabot_connect::satori_translate::translate_action(action, &params) {
-            Ok(v) => v,
-            // 协议不支持：归一化成结构化失败，而不是抛 Err 变成 gRPC 异常
-            Err(err) if super::is_unsupported_action(&err) => {
-                return Ok(super::unsupported_action_response(action, "satori"));
-            }
-            Err(err) => return Err(err),
-        };
+        let (method, body) =
+            match nyanyabot_connect::satori_translate::translate_action(action, &params) {
+                Ok(v) => v,
+                // 协议不支持：归一化成结构化失败，而不是抛 Err 变成 gRPC 异常
+                Err(err) if super::is_unsupported_action(&err) => {
+                    return Ok(super::unsupported_action_response(action, "satori"));
+                }
+                Err(err) => return Err(err),
+            };
         let body = self.materialize_channel(method.as_str(), body).await?;
         let mut response = self.api.call(&method, body).await?;
         // 成功响应才造型：失败响应的 `data` 通常是 null，造零会让插件误判成功。
@@ -419,7 +429,14 @@ mod tests {
         assert_eq!(adapter.kind(), ProtocolKind::Satori);
         let caps = adapter.capabilities();
         assert_eq!(caps.protocol, ProtocolKind::Satori);
-        for feature in ["group", "private", "guild", "channel", "reaction", "native_api"] {
+        for feature in [
+            "group",
+            "private",
+            "guild",
+            "channel",
+            "reaction",
+            "native_api",
+        ] {
             assert!(caps.supports(feature), "missing {feature}");
         }
         // Satori 不提供的能力必须不声明
@@ -442,7 +459,10 @@ mod tests {
     #[test]
     fn non_numeric_self_id_is_hashed() {
         let adapter = SatoriAdapter::new(&settings("http://127.0.0.1:5140", "bot-abc"));
-        assert_eq!(adapter.self_id(), nyanyabot_connect::satori_translate::id_from_str("bot-abc"));
+        assert_eq!(
+            adapter.self_id(),
+            nyanyabot_connect::satori_translate::id_from_str("bot-abc")
+        );
         assert_eq!(adapter.bot_ids(), vec![adapter.self_id()]);
     }
 
@@ -457,7 +477,11 @@ mod tests {
         // gRPC `Status::internal`，与 OneBot 的结构化 `{"status":"failed"}`
         // 不一致 —— 那会让插件感知到底层协议，违背「插件无感」。
         let resp = adapter
-            .call(10001, "set_group_card", json!({"group_id": 1, "user_id": 2, "card": "x"}))
+            .call(
+                10001,
+                "set_group_card",
+                json!({"group_id": 1, "user_id": 2, "card": "x"}),
+            )
             .await
             .expect("协议不支持应返回结构化失败，而非 Err");
 
@@ -555,7 +579,9 @@ mod tests {
             }
             // 2) READY
             let ready = json!({"op": 4, "body": {"logins": [], "proxyUrls": []}});
-            let _ = socket.send(AxumMessage::Text(ready.to_string().into())).await;
+            let _ = socket
+                .send(AxumMessage::Text(ready.to_string().into()))
+                .await;
             // 3) EVENT（线上类型是 message-created）
             let event = json!({
                 "op": 0,
@@ -569,10 +595,14 @@ mod tests {
                     "message": {"id": "1", "content": "hi"}
                 }
             });
-            let _ = socket.send(AxumMessage::Text(event.to_string().into())).await;
+            let _ = socket
+                .send(AxumMessage::Text(event.to_string().into()))
+                .await;
             // 4) PING → 期待 PONG
             let ping = json!({"op": 1, "body": {"n": 1}});
-            let _ = socket.send(AxumMessage::Text(ping.to_string().into())).await;
+            let _ = socket
+                .send(AxumMessage::Text(ping.to_string().into()))
+                .await;
             loop {
                 match socket.recv().await {
                     Some(Ok(AxumMessage::Text(text))) => {
@@ -598,7 +628,10 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let adapter = Arc::new(SatoriAdapter::new(&settings(&format!("http://{addr}"), "10001")));
+        let adapter = Arc::new(SatoriAdapter::new(&settings(
+            &format!("http://{addr}"),
+            "10001",
+        )));
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
         let sink: EventSink = Arc::new(move |event: Value| {
             let _ = tx.send(event);

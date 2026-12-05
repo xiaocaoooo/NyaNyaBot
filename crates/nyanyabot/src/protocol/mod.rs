@@ -462,7 +462,10 @@ mod unsupported_action_tests {
             .expect("builtin action must succeed");
 
         assert_eq!(resp.status, "ok");
-        let arr = resp.data.as_array().expect("capabilities should be an array");
+        let arr = resp
+            .data
+            .as_array()
+            .expect("capabilities should be an array");
         assert!(!arr.is_empty(), "至少应包含 OneBot 适配器");
     }
 
@@ -531,12 +534,20 @@ mod unsupported_action_tests {
             assert_eq!(ev["self_id"], 10_000, "{name}: self_id 值");
 
             // 3) CQ 码：query 插件的命令正则依赖它
-            let raw = ev["raw_message"].as_str().expect("raw_message 必须是字符串");
+            let raw = ev["raw_message"]
+                .as_str()
+                .expect("raw_message 必须是字符串");
             // 注意不能断言精确串：at 段可能附带 name= 等可选属性
             // （Milky 实测为 `[CQ:at,name=bot,qq=10000]`），而插件正则匹配的是
             // `\[CQ:at,[^\]]+\]` 这种「段整体」，所以只要求类型与号码都在即可。
-            assert!(raw.contains("[CQ:at,"), "{name}: raw_message 缺 at 段，实际 {raw}");
-            assert!(raw.contains("10000"), "{name}: raw_message 缺被 @ 的号码，实际 {raw}");
+            assert!(
+                raw.contains("[CQ:at,"),
+                "{name}: raw_message 缺 at 段，实际 {raw}"
+            );
+            assert!(
+                raw.contains("10000"),
+                "{name}: raw_message 缺被 @ 的号码，实际 {raw}"
+            );
 
             // 4) 去重键：缺了会导致同一条消息被重复处理
             assert!(!ev["real_seq"].is_null(), "{name}: 缺 real_seq");
@@ -571,8 +582,7 @@ mod unsupported_action_tests {
             action: &str,
             _params: Value,
         ) -> anyhow::Result<ApiResponse> {
-            super::unsupported_action_response(action, "fake")
-                .pipe_ok()
+            super::unsupported_action_response(action, "fake").pipe_ok()
         }
         async fn call_native(
             &self,
@@ -654,7 +664,11 @@ mod unsupported_action_tests {
 
         let mut all_ids = reg.all_bot_ids();
         all_ids.sort_unstable();
-        assert_eq!(all_ids, vec![10001, 20002], "all_bot_ids 应与 all_bots 一致");
+        assert_eq!(
+            all_ids,
+            vec![10001, 20002],
+            "all_bot_ids 应与 all_bots 一致"
+        );
     }
 
     #[test]
@@ -846,7 +860,10 @@ mod tests {
             kind: ProtocolKind::OneBot,
             ids: vec![],
         }));
-        assert_eq!(reg.resolve(0).expect("resolve").kind(), ProtocolKind::OneBot);
+        assert_eq!(
+            reg.resolve(0).expect("resolve").kind(),
+            ProtocolKind::OneBot
+        );
     }
 
     /// 「OneBot 没连、Milky 连了」——最贴近纯 Milky 部署的形态。
@@ -941,7 +958,12 @@ mod tests {
     async fn call_native_by_kind_direct() {
         let reg = registry_with_milky();
         let data = reg
-            .call_native(ProtocolKind::Milky, 10001, "get_cookies", serde_json::json!({}))
+            .call_native(
+                ProtocolKind::Milky,
+                10001,
+                "get_cookies",
+                serde_json::json!({}),
+            )
             .await
             .expect("call_native");
         assert_eq!(data["via"], "call_native");

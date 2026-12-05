@@ -1275,7 +1275,8 @@ mod tests {
 
         // 启用 Milky 后：名单内插件应被跳过
         let mut with_milky = AppConfig::default();
-        with_milky.protocols.milky = Some(json!({"enabled": true, "endpoint": "http://127.0.0.1:8080"}));
+        with_milky.protocols.milky =
+            Some(json!({"enabled": true, "endpoint": "http://127.0.0.1:8080"}));
         assert!(with_milky.protocols.has_non_onebot());
 
         // 显式关闭 Milky 则回到纯 OneBot 行为

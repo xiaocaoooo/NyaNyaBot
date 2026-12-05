@@ -230,9 +230,7 @@ impl ConnectAdapter {
             .collect();
 
         if peers.is_empty() {
-            tracing::warn!(
-                "connect: no valid peers configured; every handshake will be rejected"
-            );
+            tracing::warn!("connect: no valid peers configured; every handshake will be rejected");
         }
 
         let state = Arc::new(server::ServerState {
@@ -340,7 +338,9 @@ fn hex_decode(s: &str) -> Result<Vec<u8>> {
     }
     (0..s.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| anyhow::anyhow!("invalid hex: {e}")))
+        .map(|i| {
+            u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| anyhow::anyhow!("invalid hex: {e}"))
+        })
         .collect()
 }
 
@@ -443,7 +443,17 @@ mod tests {
     async fn call_without_link_errors_instead_of_faking_success() {
         let adapter = ConnectAdapter::new(&ConnectSettings::default());
         // 关键行为：没有链路时必须报错，不能返回 ok —— 否则插件会误判消息已发出
-        assert!(adapter.call(10001, "send_group_msg", serde_json::json!({})).await.is_err());
-        assert!(adapter.call_native(10001, "ping", serde_json::json!({})).await.is_err());
+        assert!(
+            adapter
+                .call(10001, "send_group_msg", serde_json::json!({}))
+                .await
+                .is_err()
+        );
+        assert!(
+            adapter
+                .call_native(10001, "ping", serde_json::json!({}))
+                .await
+                .is_err()
+        );
     }
 }

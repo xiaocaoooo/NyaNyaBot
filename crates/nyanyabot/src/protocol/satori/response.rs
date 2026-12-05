@@ -21,8 +21,8 @@
 use serde_json::{Map, Value, json};
 
 use nyanyabot_connect::satori_translate::{
-    CHANNEL_DIRECT, channel_type_number, elements_to_segments, extract_elements,
-    first_non_empty, id_from_str, js_string, segments_to_cq, sender_object,
+    CHANNEL_DIRECT, channel_type_number, elements_to_segments, extract_elements, first_non_empty,
+    id_from_str, js_string, segments_to_cq, sender_object,
 };
 
 /// 把 Satori 的响应 `data` 归一化成 OneBot v11 形状。
@@ -39,12 +39,9 @@ pub fn shape_onebot_data(action: &str, data: Value) -> Value {
         "get_group_info" => group_info(&data),
         "get_group_list" => Value::Array(list_items(&data).iter().map(group_info).collect()),
         "get_group_member_info" => group_member_info(&data),
-        "get_group_member_list" => Value::Array(
-            list_items(&data)
-                .iter()
-                .map(group_member_info)
-                .collect(),
-        ),
+        "get_group_member_list" => {
+            Value::Array(list_items(&data).iter().map(group_member_info).collect())
+        }
         "get_stranger_info" => user_info(&data),
         "get_msg" => message(&data),
         "send_group_msg" | "send_private_msg" | "send_msg" => send_result(&data),
@@ -126,17 +123,24 @@ fn message(data: &Value) -> Value {
         .map(js_string)
         .unwrap_or_default();
 
-    let user = data
-        .get("user")
-        .and_then(Value::as_object)
-        .or_else(|| data.get("member").and_then(|m| m.get("user")).and_then(Value::as_object));
+    let user = data.get("user").and_then(Value::as_object).or_else(|| {
+        data.get("member")
+            .and_then(|m| m.get("user"))
+            .and_then(Value::as_object)
+    });
     let member = data.get("member").and_then(Value::as_object);
     // 私聊消息的对方 id 只出现在 channel.id 上。
     let user_id_text = user
         .and_then(|u| u.get("id"))
         .map(js_string)
         .filter(|id| !id.is_empty())
-        .or_else(|| if direct { Some(channel_id.clone()) } else { None })
+        .or_else(|| {
+            if direct {
+                Some(channel_id.clone())
+            } else {
+                None
+            }
+        })
         .unwrap_or_default();
     let user_id = id_from_str(&user_id_text);
 
@@ -357,6 +361,9 @@ mod tests {
 
     #[test]
     fn null_data_stays_null() {
-        assert_eq!(shape_onebot_data("get_group_info", Value::Null), Value::Null);
+        assert_eq!(
+            shape_onebot_data("get_group_info", Value::Null),
+            Value::Null
+        );
     }
 }

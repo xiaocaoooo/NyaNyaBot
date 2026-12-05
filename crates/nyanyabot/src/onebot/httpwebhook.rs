@@ -107,7 +107,11 @@ async fn receive(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(reason) = nyanyabot_connect::shared::check_inbound_token(&state.secret, &headers, query.access_token.as_deref()) {
+    if let Err(reason) = nyanyabot_connect::shared::check_inbound_token(
+        &state.secret,
+        &headers,
+        query.access_token.as_deref(),
+    ) {
         warn!(reason = %reason, "http_webhook: rejected");
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
@@ -159,7 +163,9 @@ mod tests {
 
     #[test]
     fn empty_secret_skips_check() {
-        assert!(nyanyabot_connect::shared::check_inbound_token("", &HeaderMap::new(), None).is_ok());
+        assert!(
+            nyanyabot_connect::shared::check_inbound_token("", &HeaderMap::new(), None).is_ok()
+        );
     }
 
     #[test]
@@ -177,15 +183,32 @@ mod tests {
 
     #[test]
     fn query_token_is_accepted() {
-        assert!(nyanyabot_connect::shared::check_inbound_token("s3cret", &HeaderMap::new(), Some("s3cret")).is_ok());
+        assert!(
+            nyanyabot_connect::shared::check_inbound_token(
+                "s3cret",
+                &HeaderMap::new(),
+                Some("s3cret")
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn wrong_token_is_rejected() {
         let h = headers_with("Bearer wrong");
         assert!(nyanyabot_connect::shared::check_inbound_token("s3cret", &h, None).is_err());
-        assert!(nyanyabot_connect::shared::check_inbound_token("s3cret", &HeaderMap::new(), Some("wrong")).is_err());
-        assert!(nyanyabot_connect::shared::check_inbound_token("s3cret", &HeaderMap::new(), None).is_err());
+        assert!(
+            nyanyabot_connect::shared::check_inbound_token(
+                "s3cret",
+                &HeaderMap::new(),
+                Some("wrong")
+            )
+            .is_err()
+        );
+        assert!(
+            nyanyabot_connect::shared::check_inbound_token("s3cret", &HeaderMap::new(), None)
+                .is_err()
+        );
     }
 
     #[test]
