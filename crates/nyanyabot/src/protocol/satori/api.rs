@@ -107,7 +107,11 @@ impl SatoriApi {
 
     /// `POST` 目标 URL：`{http_base}/v1/{method}`。
     pub fn method_url(&self, method: &str) -> Result<String> {
-        Ok(format!("{}/v1/{}", self.http_base()?, method.trim_start_matches('/')))
+        Ok(format!(
+            "{}/v1/{}",
+            self.http_base()?,
+            method.trim_start_matches('/')
+        ))
     }
 
     /// 事件流 URL：`{ws_base}/v1/events`。
@@ -143,9 +147,9 @@ fn split_endpoint(endpoint: &str) -> Result<(String, String)> {
     if endpoint.is_empty() {
         bail!("satori: endpoint is empty");
     }
-    let (scheme, rest) = endpoint
-        .split_once("://")
-        .ok_or_else(|| anyhow!("satori: endpoint must start with a scheme (http:// or ws://), got '{endpoint}'"))?;
+    let (scheme, rest) = endpoint.split_once("://").ok_or_else(|| {
+        anyhow!("satori: endpoint must start with a scheme (http:// or ws://), got '{endpoint}'")
+    })?;
     let scheme = scheme.trim().to_ascii_lowercase();
     let mut host = rest.trim_end_matches('/');
     if let Some(stripped) = host.strip_suffix("/v1") {
@@ -209,7 +213,9 @@ mod tests {
             assert_eq!(api(raw).ws_base().unwrap(), "ws://127.0.0.1:5140");
         }
         assert_eq!(
-            api("http://127.0.0.1:5140").method_url("message.create").unwrap(),
+            api("http://127.0.0.1:5140")
+                .method_url("message.create")
+                .unwrap(),
             "http://127.0.0.1:5140/v1/message.create"
         );
         assert_eq!(

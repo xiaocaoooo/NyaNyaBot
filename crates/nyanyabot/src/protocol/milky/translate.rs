@@ -267,11 +267,18 @@ fn translate_message(data: &Value, self_id: i64, time: i64) -> Option<Value> {
     let message = segments_from_milky(&segments);
     let raw_message = segments_to_cq(&message);
     // 事件自带的 time 与消息时间基本一致，事件缺 time 时回落到消息时间。
-    let time = if time != 0 { time } else { i64_field(data, "time") };
+    let time = if time != 0 {
+        time
+    } else {
+        i64_field(data, "time")
+    };
 
     let (message_type, sub_type, group_id, sender) = match scene.as_str() {
         "group" => {
-            let member = data.get("group_member").cloned().unwrap_or_else(|| json!({}));
+            let member = data
+                .get("group_member")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             let role = {
                 let role = str_field(&member, "role");
                 if role.is_empty() {
@@ -1405,7 +1412,8 @@ mod tests {
 
     #[test]
     fn file_segment_degrades_to_text() {
-        let segments = vec![json!({"type": "file", "data": {"file": "/tmp/a.txt", "name": "a.txt"}})];
+        let segments =
+            vec![json!({"type": "file", "data": {"file": "/tmp/a.txt", "name": "a.txt"}})];
         let (out, warnings) = segments_to_milky(&segments);
         assert_eq!(out[0]["type"], "text");
         assert_eq!(warnings.len(), 1);
@@ -1436,7 +1444,8 @@ mod tests {
     #[test]
     fn group_admin_actions_translated() {
         let params = json!({"group_id": 42i64, "user_id": 7i64, "enable": false});
-        let (endpoint, body) = translate_action("set_group_whole_ban", &params).expect("translated");
+        let (endpoint, body) =
+            translate_action("set_group_whole_ban", &params).expect("translated");
         assert_eq!(endpoint, "set_group_whole_mute");
         assert_eq!(body["is_mute"], json!(false));
 
@@ -1453,7 +1462,8 @@ mod tests {
 
     #[test]
     fn emoji_like_action_translated() {
-        let params = json!({"group_id": 42i64, "message_id": 9i64, "emoji_id": "128512", "set": true});
+        let params =
+            json!({"group_id": 42i64, "message_id": 9i64, "emoji_id": "128512", "set": true});
         let (endpoint, body) = translate_action("set_msg_emoji_like", &params).expect("translated");
         assert_eq!(endpoint, "send_group_message_reaction");
         assert_eq!(body["message_seq"], json!(9));
@@ -1492,7 +1502,9 @@ mod tests {
 
     #[test]
     fn unsupported_action_errors() {
-        let err = translate_action("send_poke", &json!({})).unwrap_err().to_string();
+        let err = translate_action("send_poke", &json!({}))
+            .unwrap_err()
+            .to_string();
         assert_eq!(err, "unsupported action 'send_poke' on milky");
     }
 
@@ -1505,7 +1517,8 @@ mod tests {
                 {"type": "node", "data": {"user_id": 8i64, "nickname": "乙", "content": "二"}}
             ],
         });
-        let (endpoint, body) = translate_action("send_group_forward_msg", &params).expect("translated");
+        let (endpoint, body) =
+            translate_action("send_group_forward_msg", &params).expect("translated");
         assert_eq!(endpoint, "send_group_message");
         assert_eq!(body["message"][0]["type"], "forward");
         let messages = body["message"][0]["data"]["messages"]

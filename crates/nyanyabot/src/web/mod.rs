@@ -26,9 +26,9 @@ use crate::config::{
     Store, apply_config_patch, normalize_string_map, string_maps_equal, validate_env_key,
 };
 use crate::onebot::reversews::Server as ReverseWsServer;
-use crate::protocol::ProtocolRegistry;
 use crate::plugin::Manager;
 use crate::pluginhost::PluginHost;
+use crate::protocol::ProtocolRegistry;
 use crate::stats::Stats;
 use crate::triggerlog::{PluginTriggerLogQuery, Recorder as TriggerRecorder};
 

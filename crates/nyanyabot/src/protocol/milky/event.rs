@@ -19,9 +19,9 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::sync::Notify;
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
-use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 use super::translate;
@@ -195,7 +195,10 @@ fn handle_frame(text: &str, self_id_hint: i64, sink: &EventSink) {
                 .get("event_type")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            debug!(event_type, "milky event type has no OneBot mapping, ignored");
+            debug!(
+                event_type,
+                "milky event type has no OneBot mapping, ignored"
+            );
         }
     }
 }

@@ -14,8 +14,8 @@ use crate::onebot::transport::{OneBotTransports, ReverseWsTransport};
 use crate::plugin::Manager;
 use crate::pluginhost::PluginHost;
 use crate::protocol::ProtocolRegistry;
-use crate::protocol::milky::{MilkyAdapter, MilkySettings};
 use crate::protocol::connect::{ConnectAdapter, ConnectSettings};
+use crate::protocol::milky::{MilkyAdapter, MilkySettings};
 use crate::protocol::onebot::OneBotAdapter;
 use crate::protocol::satori::{SatoriAdapter, SatoriSettings};
 use crate::stats::Stats;
@@ -65,9 +65,11 @@ impl App {
             vec![Arc::new(ReverseWsTransport::new(onebot.clone()))];
 
         // 正向 WS：对象先建好，等 sink 就绪后再 spawn 事件循环。
-        let forward_ws = cfg.onebot.forward_ws.clone().map(|fw_cfg| {
-            Arc::new(crate::onebot::forwardws::ForwardWs::new(&fw_cfg))
-        });
+        let forward_ws = cfg
+            .onebot
+            .forward_ws
+            .clone()
+            .map(|fw_cfg| Arc::new(crate::onebot::forwardws::ForwardWs::new(&fw_cfg)));
         if let Some(fw) = &forward_ws {
             ob_transports.push(fw.clone());
         }
@@ -78,9 +80,11 @@ impl App {
         }
 
         // HTTP Webhook：对象先建好，等 sink 就绪后再起监听。
-        let http_webhook = cfg.onebot.http_webhook.clone().map(|hook_cfg| {
-            Arc::new(crate::onebot::httpwebhook::HttpWebhook::new(&hook_cfg))
-        });
+        let http_webhook = cfg
+            .onebot
+            .http_webhook
+            .clone()
+            .map(|hook_cfg| Arc::new(crate::onebot::httpwebhook::HttpWebhook::new(&hook_cfg)));
         if let Some(hook) = &http_webhook {
             ob_transports.push(hook.clone());
         }
@@ -246,18 +250,25 @@ impl App {
         // 时退出，其它错误都在内部按退避重连。
         let protocol_shutdown = Arc::new(tokio::sync::Notify::new());
         if let Some(adapter) = &milky_adapter {
-            let handle = adapter.clone().spawn(sink.clone(), protocol_shutdown.clone());
+            let handle = adapter
+                .clone()
+                .spawn(sink.clone(), protocol_shutdown.clone());
             tracing::debug!("milky event loop spawned");
             drop(handle);
         }
         if let Some(adapter) = &satori_adapter {
-            let handle = adapter.clone().spawn(sink.clone(), protocol_shutdown.clone());
+            let handle = adapter
+                .clone()
+                .spawn(sink.clone(), protocol_shutdown.clone());
             tracing::debug!("satori event loop spawned");
             drop(handle);
         }
         if let Some(adapter) = &connect_adapter {
             // connect 是服务端形态：spawn 启动 WSS 监听，等 Connect 连进来。
-            match adapter.clone().spawn(sink.clone(), protocol_shutdown.clone()) {
+            match adapter
+                .clone()
+                .spawn(sink.clone(), protocol_shutdown.clone())
+            {
                 Ok(handle) => {
                     tracing::debug!("connect wss listener spawned");
                     drop(handle);

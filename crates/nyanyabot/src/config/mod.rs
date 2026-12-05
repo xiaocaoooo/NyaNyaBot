@@ -84,10 +84,7 @@ impl ProtocolsConfig {
         fn active(slot: &Option<Value>) -> bool {
             match slot {
                 None => false,
-                Some(v) => v
-                    .get("enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
+                Some(v) => v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             }
         }
         active(&self.milky) || active(&self.satori) || active(&self.connect)
@@ -98,10 +95,7 @@ impl ProtocolsConfig {
         fn active(slot: &Option<Value>) -> bool {
             match slot {
                 None => false,
-                Some(v) => v
-                    .get("enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
+                Some(v) => v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             }
         }
         let mut names = Vec::new();
@@ -1031,7 +1025,9 @@ mod tests {
             http_webhook: None,
         };
         assert!(cfg.active_transports().is_empty());
-        let err = cfg.validate().expect_err("empty transport set must be rejected");
+        let err = cfg
+            .validate()
+            .expect_err("empty transport set must be rejected");
         assert!(err.to_string().contains("at least one transport"), "{err}");
     }
 

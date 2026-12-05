@@ -13,13 +13,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nyanyabot_connect::downstream::{Downstream, DownstreamKind};
-use nyanyabot_connect::session;
-use nyanyabot_connect::crypto::generate_keypair;
 use nyanyabot::onebot::transport::OneBotTransport;
+use nyanyabot::protocol::EventSink;
 use nyanyabot::protocol::connect::link::accept_handshake;
 use nyanyabot::protocol::connect::link::spawn_link;
-use nyanyabot::protocol::EventSink;
+use nyanyabot_connect::crypto::generate_keypair;
+use nyanyabot_connect::downstream::{Downstream, DownstreamKind};
+use nyanyabot_connect::session;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -79,15 +79,9 @@ async fn real_tcp_round_trip_both_directions() {
     let mut client_stream = tokio::net::TcpStream::connect(addr)
         .await
         .expect("client connect");
-    let transport = session::handshake(
-        &mut client_stream,
-        &KEY_ID,
-        &client_priv,
-        &host_pub,
-        &psk,
-    )
-    .await
-    .expect("client handshake");
+    let transport = session::handshake(&mut client_stream, &KEY_ID, &client_priv, &host_pub, &psk)
+        .await
+        .expect("client handshake");
 
     let client_session = session::spawn_session(
         transport,

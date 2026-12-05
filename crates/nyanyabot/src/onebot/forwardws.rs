@@ -32,8 +32,8 @@ use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tracing::{debug, info, warn};
 
 use super::ob11::{ApiRequest, ApiResponse};
@@ -175,7 +175,8 @@ impl ForwardWs {
         });
 
         // 登录信息：best effort，读循环已在跑，能并行完成
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), self.fetch_login_info()).await;
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(3), self.fetch_login_info()).await;
 
         let _ = read_task.await;
         write_task.abort();
@@ -184,9 +185,7 @@ impl ForwardWs {
 
     /// 查一次登录信息填充 `self_id`。
     async fn fetch_login_info(&self) {
-        if let Ok(resp) = self
-            .call(0, "get_login_info", Value::Null)
-            .await
+        if let Ok(resp) = self.call(0, "get_login_info", Value::Null).await
             && let Some(id) = resp.data.get("user_id").and_then(|v| v.as_i64())
         {
             *self.self_id.lock().expect("self_id mutex") = Some(id);

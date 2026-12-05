@@ -21,11 +21,11 @@
 //! TLS 在这套架构里是额外的纵深防御，不是唯一防线。
 
 use std::collections::HashMap;
-use std::time::Duration;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use axum::Router;
@@ -37,7 +37,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::{info, warn};
 
-use super::link::{KEY_ID_LEN, ConnectLink, accept_handshake, spawn_link};
+use super::link::{ConnectLink, KEY_ID_LEN, accept_handshake, spawn_link};
 use super::{ConnectSettings, frame};
 use crate::protocol::EventSink;
 
@@ -198,7 +198,9 @@ pub fn start(state: Arc<ServerState>) -> Result<tokio::task::JoinHandle<()>> {
         state.settings.path.clone()
     };
 
-    let app = Router::new().route(&path, get(ws_upgrade)).with_state(state);
+    let app = Router::new()
+        .route(&path, get(ws_upgrade))
+        .with_state(state);
 
     Ok(tokio::spawn(async move {
         let listener = match tokio::net::TcpListener::bind(addr).await {
@@ -229,13 +231,9 @@ async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<Arc<ServerState>>)
 async fn handle_socket(socket: WebSocket, state: Arc<ServerState>) -> Result<()> {
     let mut stream = WsByteStream::new(socket);
 
-    let (transport, key_id) = accept_handshake(
-        &mut stream,
-        &state.local_private,
-        &state.peers,
-    )
-    .await
-    .context("connect: handshake")?;
+    let (transport, key_id) = accept_handshake(&mut stream, &state.local_private, &state.peers)
+        .await
+        .context("connect: handshake")?;
 
     info!(key_id = %hex(&key_id), "connect: handshake complete");
 

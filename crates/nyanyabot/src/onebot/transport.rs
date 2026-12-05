@@ -135,11 +135,7 @@ impl OneBotTransports {
 
     /// 全部 bot id（去重、升序）。
     pub fn all_bot_ids(&self) -> Vec<i64> {
-        let mut ids: Vec<i64> = self
-            .transports
-            .iter()
-            .flat_map(|t| t.bot_ids())
-            .collect();
+        let mut ids: Vec<i64> = self.transports.iter().flat_map(|t| t.bot_ids()).collect();
         ids.sort_unstable();
         ids.dedup();
         ids
@@ -181,19 +177,12 @@ impl OneBotTransports {
         // self_id == 0：只在唯一传输时才可推断
         match self.transports.len() {
             1 => Ok(&self.transports[0]),
-            n => bail!(
-                "onebot: self_id is required when {n} transports are configured"
-            ),
+            n => bail!("onebot: self_id is required when {n} transports are configured"),
         }
     }
 
     /// 发起 action。
-    pub async fn call(
-        &self,
-        self_id: i64,
-        action: &str,
-        params: Value,
-    ) -> Result<ApiResponse> {
+    pub async fn call(&self, self_id: i64, action: &str, params: Value) -> Result<ApiResponse> {
         let transport = self.pick(self_id)?;
         if !transport.kind().can_call() {
             bail!(
@@ -240,9 +229,11 @@ impl ReverseWsTransport {
         }
 
         if let Ok(resp) = self.server.call("get_version_info", Value::Null).await {
-            let detected =
-                nyanyabot_connect::platform::provider_from_version_info(&resp.data);
-            tracing::debug!(provider = detected.name(), "reverse_ws: provider identified");
+            let detected = nyanyabot_connect::platform::provider_from_version_info(&resp.data);
+            tracing::debug!(
+                provider = detected.name(),
+                "reverse_ws: provider identified"
+            );
             *self.provider.lock().expect("provider mutex") = Some(detected);
         }
     }
@@ -361,7 +352,10 @@ mod tests {
         ]);
 
         // 不猜测、不回落：发消息有副作用，猜错会让消息进错群
-        let err = all.call(99999, "send_group_msg", json!({})).await.unwrap_err();
+        let err = all
+            .call(99999, "send_group_msg", json!({}))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("no transport serves"), "{err}");
     }
 
@@ -449,9 +443,7 @@ mod tests {
 
     #[test]
     fn priority_order_is_explicit() {
-        assert!(
-            TransportKind::ReverseWs.priority() < TransportKind::ForwardWs.priority()
-        );
+        assert!(TransportKind::ReverseWs.priority() < TransportKind::ForwardWs.priority());
         assert!(TransportKind::ForwardWs.priority() < TransportKind::HttpApi.priority());
         assert_eq!(TransportKind::HttpWebhook.priority(), 3);
     }

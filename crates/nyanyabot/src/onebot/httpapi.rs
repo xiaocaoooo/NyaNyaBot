@@ -89,7 +89,11 @@ impl HttpApi {
         let url = format!("{base}/{action}");
 
         // OneBot v11：无参数时仍要传 `{}`，空 body 会被部分实现拒绝
-        let body = if params.is_null() { Value::Object(Default::default()) } else { params };
+        let body = if params.is_null() {
+            Value::Object(Default::default())
+        } else {
+            params
+        };
         let payload = serde_json::to_vec(&body).context("http_api: serialize params")?;
 
         let mut builder = Request::builder()
@@ -122,7 +126,6 @@ impl HttpApi {
         Ok(normalize_response(status, action, &raw))
     }
 }
-
 
 impl HttpApi {
     /// 惰性探测提供者：只在第一次有效调用时执行一次。
@@ -212,7 +215,13 @@ fn normalize_response(http_status: u16, action: &str, raw: &[u8]) -> ApiResponse
         .get("status")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .unwrap_or_else(|| if retcode == 0 { "ok".into() } else { "failed".into() });
+        .unwrap_or_else(|| {
+            if retcode == 0 {
+                "ok".into()
+            } else {
+                "failed".into()
+            }
+        });
 
     ApiResponse {
         status,

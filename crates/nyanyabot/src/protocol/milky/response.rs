@@ -79,12 +79,7 @@ fn group_member_info(data: &Value) -> Value {
 
 /// `{members: [GroupMemberEntity]}` → 顶层数组。
 fn group_member_list(data: &Value) -> Value {
-    Value::Array(
-        list_at(data, "members")
-            .iter()
-            .map(member_object)
-            .collect(),
-    )
+    Value::Array(list_at(data, "members").iter().map(member_object).collect())
 }
 
 fn member_object(member: &Value) -> Value {
@@ -269,7 +264,10 @@ mod tests {
         assert_eq!(onebot["nickname"], json!("阿喵"));
         assert_eq!(onebot["card"], json!("群名片"));
         assert_eq!(onebot["role"], json!("admin"));
-        assert!(onebot.get("member").is_none(), "member wrapper must be gone");
+        assert!(
+            onebot.get("member").is_none(),
+            "member wrapper must be gone"
+        );
     }
 
     #[test]
@@ -357,7 +355,8 @@ mod tests {
     #[test]
     fn send_results_rename_message_seq() {
         for action in ["send_group_msg", "send_private_msg", "send_msg"] {
-            let onebot = shape_onebot_data(action, json!({"message_seq": 777, "time": 1_700_000_000}));
+            let onebot =
+                shape_onebot_data(action, json!({"message_seq": 777, "time": 1_700_000_000}));
             assert_eq!(onebot["message_id"], json!(777), "action={action}");
             assert!(onebot.get("message_seq").is_none(), "action={action}");
         }
@@ -375,6 +374,9 @@ mod tests {
 
     #[test]
     fn null_data_stays_null() {
-        assert_eq!(shape_onebot_data("get_group_info", Value::Null), Value::Null);
+        assert_eq!(
+            shape_onebot_data("get_group_info", Value::Null),
+            Value::Null
+        );
     }
 }

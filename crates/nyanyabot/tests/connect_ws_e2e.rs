@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use nyanyabot::protocol::EventSink;
-use nyanyabot::protocol::connect::server::{LinkSlot, ServerState, start};
 use nyanyabot::protocol::connect::ConnectSettings;
+use nyanyabot::protocol::connect::server::{LinkSlot, ServerState, start};
 use nyanyabot_connect::crypto::generate_keypair;
 use nyanyabot_connect::downstream::{Downstream, DownstreamKind};
 use nyanyabot_connect::session;
@@ -40,7 +40,9 @@ impl Downstream for EchoDownstream {
 }
 
 async fn free_port() -> u16 {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     l.local_addr().expect("addr").port()
 }
 
@@ -77,14 +79,20 @@ async fn real_websocket_end_to_end() {
 
     // Connect 侧：连真实 WS，用 WsByteStream 包装
     let url = format!("ws://127.0.0.1:{port}/connect");
-    let (socket, _resp) = tokio_tungstenite::connect_async(&url).await.expect("ws connect");
+    let (socket, _resp) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("ws connect");
     let mut stream = WsByteStream::new(socket);
 
     let transport = session::handshake(&mut stream, &KEY_ID, &client_priv, &host_pub, &psk)
         .await
         .expect("handshake");
 
-    let sess = session::spawn_session(transport, stream, Arc::new(EchoDownstream) as Arc<dyn Downstream>);
+    let sess = session::spawn_session(
+        transport,
+        stream,
+        Arc::new(EchoDownstream) as Arc<dyn Downstream>,
+    );
 
     // 等宿主把链路发布到 link_slot
     let mut waited = 0;
@@ -118,7 +126,12 @@ async fn real_websocket_end_to_end() {
     // 方向 2：宿主 → Connect call/reply
     let resp = tokio::time::timeout(
         Duration::from_secs(5),
-        link.call(10001, "send_group_msg", json!({"group_id":42}), Duration::from_secs(3)),
+        link.call(
+            10001,
+            "send_group_msg",
+            json!({"group_id":42}),
+            Duration::from_secs(3),
+        ),
     )
     .await
     .expect("call outer timeout")
@@ -162,7 +175,9 @@ async fn oversized_event_is_fragmented_across_real_websocket() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let url = format!("ws://127.0.0.1:{port}/connect");
-    let (socket, _) = tokio_tungstenite::connect_async(&url).await.expect("ws connect");
+    let (socket, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("ws connect");
     let mut stream = WsByteStream::new(socket);
 
     let transport = session::handshake(&mut stream, &KEY_ID, &client_priv, &host_pub, &psk)

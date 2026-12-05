@@ -14,7 +14,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::response::IntoResponse;
 use axum::routing::post;
-use nyanyabot::config::{HttpApiConfig, HttpWebhookConfig, ForwardWSConfig};
+use nyanyabot::config::{ForwardWSConfig, HttpApiConfig, HttpWebhookConfig};
 use nyanyabot::onebot::forwardws::ForwardWs;
 use nyanyabot::onebot::httpapi::HttpApi;
 use nyanyabot::onebot::httpwebhook::HttpWebhook;
@@ -24,7 +24,9 @@ use serde_json::{Value, json};
 
 /// 取一个空闲端口：绑 0 拿系统分配的端口后立刻释放。
 async fn free_port() -> u16 {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     l.local_addr().expect("addr").port()
 }
 
@@ -39,8 +41,12 @@ async fn http_api_calls_mock_server() {
 
     let port = free_port().await;
     let app = Router::new().route("/get_status", post(handler));
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("listen");
-    tokio::spawn(async move { axum::serve(listener, app).await.ok(); });
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("listen");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
 
     let api = HttpApi::new(&HttpApiConfig {
         base_url: format!("http://127.0.0.1:{port}"),
@@ -48,7 +54,10 @@ async fn http_api_calls_mock_server() {
         timeout_secs: 5,
     });
 
-    let resp = api.call(0, "get_status", Value::Null).await.expect("http api call");
+    let resp = api
+        .call(0, "get_status", Value::Null)
+        .await
+        .expect("http api call");
     assert_eq!(resp.status, "ok");
     assert_eq!(resp.retcode, 0);
     assert_eq!(resp.data["online"], json!(true));
@@ -62,8 +71,12 @@ async fn http_api_propagates_business_failure() {
 
     let port = free_port().await;
     let app = Router::new().route("/send_msg", post(handler));
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("listen");
-    tokio::spawn(async move { axum::serve(listener, app).await.ok(); });
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("listen");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
 
     let api = HttpApi::new(&HttpApiConfig {
         base_url: format!("http://127.0.0.1:{port}"),
@@ -71,7 +84,10 @@ async fn http_api_propagates_business_failure() {
         timeout_secs: 5,
     });
 
-    let resp = api.call(0, "send_msg", json!({"message": "hi"})).await.expect("call");
+    let resp = api
+        .call(0, "send_msg", json!({"message": "hi"}))
+        .await
+        .expect("call");
     // 业务失败不是传输错误：必须正常返回，让插件自己判断
     assert_eq!(resp.status, "failed");
     assert_eq!(resp.retcode, -403);
@@ -180,7 +196,9 @@ async fn forward_ws_round_trips_call_via_echo() {
         axum::routing::get(|ws: axum::extract::WebSocketUpgrade| async move {
             ws.on_upgrade(|mut socket| async move {
                 while let Some(Ok(axum::extract::ws::Message::Text(text))) = socket.next().await {
-                    let Ok(req) = serde_json::from_str::<Value>(&text) else { continue };
+                    let Ok(req) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
                     let echo = req.get("echo").cloned().unwrap_or(Value::Null);
                     let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
                     let resp = json!({
@@ -189,15 +207,23 @@ async fn forward_ws_round_trips_call_via_echo() {
                         "data": {"echoed_action": action},
                         "echo": echo
                     });
-                    if socket.send(axum::extract::ws::Message::Text(resp.to_string().into())).await.is_err() {
+                    if socket
+                        .send(axum::extract::ws::Message::Text(resp.to_string().into()))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
             })
         }),
     );
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("listen");
-    tokio::spawn(async move { axum::serve(listener, app).await.ok(); });
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("listen");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
 
     let sink: EventSink = Arc::new(|_| {});
     let fw = Arc::new(ForwardWs::new(&ForwardWSConfig {
