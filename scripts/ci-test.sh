@@ -102,7 +102,9 @@ if [[ -n "$CONNECT_DIR" ]]; then
 fi
 cd "$HOST_DIR"
 set +e
-E2E_OUTPUT=$("$CARGO" test -p nyanyabot --test e2e_full 2>&1)
+# --test-threads=1：libtest 并发会同时拉 12 份宿主+插件进程（即使场景体
+# 有 E2E_SERIAL 串行锁，进程启动本身也并发），2 核 runner 直接资源耗尽。
+E2E_OUTPUT=$("$CARGO" test -p nyanyabot --test e2e_full -- --test-threads=1 2>&1)
 E2E_STATUS=$?
 set -e
 echo "$E2E_OUTPUT" | grep -E "^test scenario|^test result: (ok|FAILED)" || true
