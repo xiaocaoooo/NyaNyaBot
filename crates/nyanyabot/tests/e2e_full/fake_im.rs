@@ -23,7 +23,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
-use axum::routing::get;
+use axum::routing::{get, post};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -71,6 +71,36 @@ impl ImHandle {
     pub fn next_msg_id(&self) -> i64 {
         self.next_message_id.fetch_add(1, Ordering::SeqCst) + 1000
     }
+
+    /// 正向形态专用构造：绑定一条「已连 client」计数器与广播通道。
+    pub fn for_forward(self_id: i64) -> Self {
+        Self {
+            record: Arc::new(Mutex::new(ImRecord::default())),
+            next_message_id: Arc::new(AtomicI64::new(0)),
+            heartbeat: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            self_id,
+        }
+    }
+
+    /// 是否已有 client 连上我们的 WS server（宿主 connect 的信号）。
+    pub fn has_ws_client(&self) -> bool {
+        FORWARD_CLIENTS.load(Ordering::SeqCst) > 0
+    }
+}
+
+/// 正向 WS server 的当前连接数（全局：测试进程一次只跑一个场景）。
+static FORWARD_CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FORWARD_EVENT_TX: Mutex<Option<mpsc::UnboundedSender<Value>>> = Mutex::new(None);
+
+/// 向所有连着的宿主广播事件（server→client 推送语义）。
+pub async fn broadcast_forward_event(event: Value) -> anyhow::Result<()> {
+    let tx = FORWARD_EVENT_TX.lock().unwrap().clone();
+    let Some(tx) = tx else {
+        anyhow::bail!("没有宿主连上模拟器正向 WS");
+    };
+    tx.send(event)
+        .map_err(|e| anyhow::anyhow!("broadcast send: {e}"))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -177,6 +207,9 @@ async fn ws_upgrade(
 
 async fn ws_session(socket: WebSocket, handle: ImHandle) {
     let (mut sender, mut receiver) = socket.split();
+    FORWARD_CLIENTS.fetch_add(1, Ordering::SeqCst);
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Value>();
+    *FORWARD_EVENT_TX.lock().unwrap() = Some(ev_tx);
     // 心跳任务：每 30s 推 lifecycle（模拟真实 IM 的 keepalive）
     let (hb_tx, mut hb_rx) = mpsc::channel::<Value>(8);
     let hb_handle = handle.clone();
@@ -219,8 +252,65 @@ async fn ws_session(socket: WebSocket, handle: ImHandle) {
                     break;
                 }
             }
+            ev = ev_rx.recv() => {
+                let Some(ev) = ev else { break };
+                if sender
+                    .send(Message::Text(ev.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
         }
     }
+    FORWARD_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+}
+
+// ---------------------------------------------------------------------------
+// HTTP API 形态：宿主 HttpApi 主动 POST 到我们（模拟器是 HTTP server）
+// 路由：POST {base}/<action>，body=params，回 {status,retcode,data,echo}
+// ---------------------------------------------------------------------------
+
+pub async fn serve_http_api(handle: ImHandle) -> anyhow::Result<(u16, ImHandle)> {
+    let port = crate::alloc_port();
+    let state = SimState {
+        handle: handle.clone(),
+    };
+    let app = Router::new()
+        .route("/{*action}", post(http_action))
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok((port, handle))
+}
+
+async fn http_action(
+    State(state): State<SimState>,
+    axum::extract::Path(action): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Json<Value> {
+    // 鉴权语义与真实 IM 一致：Authorization: Bearer <token>
+    // （token 由宿主配置决定；模拟器不校验值——那是宿主的职责，
+    //  这里只需要确认宿主真的带头了）
+    let has_auth = headers
+        .get("authorization")
+        .map(|v| {
+            v.to_str()
+                .map(|t| t.starts_with("Bearer "))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let params: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let mut msg = json!({"action": action, "params": params});
+    if has_auth {
+        msg["echo"] = json!("http-e2e");
+    }
+    let reply = persona_dispatch(msg, &state.handle);
+    axum::response::Json(reply)
 }
 
 // ---------------------------------------------------------------------------

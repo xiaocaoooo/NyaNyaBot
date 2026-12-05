@@ -15,31 +15,109 @@ pub struct HostProc {
     pub self_id: i64,
 }
 
-/// 组装宿主配置并拉起真实 nyanyabot 进程。
-///
-/// 生产形态细节（与 main.rs 的启动语义一致）：
-/// - 宿主 data_dir = `$CWD/data`，配置文件即 `data/config.json`
-/// - 插件目录 = `$CWD/plugins`（`load_dir("plugins")` 相对 CWD）
-/// - 未启用的传输保持 `None`，与生产默认一致；各场景按需开。
-pub fn launch(ws_port: u16, web_port: u16, access_token: &str, self_id: i64) -> Result<HostProc> {
-    let ws = Workspace::new("host")?;
-    launch_in(ws, ws_port, web_port, access_token, self_id)
+/// 各传输的启用形态（None = 生产默认关闭）。
+#[derive(Default)]
+pub struct TransportConfig {
+    pub reverse_ws: Option<ReverseWsOpts>,
+    pub forward_ws: Option<ForwardWsOpts>,
+    pub http_api: Option<HttpApiOpts>,
+    pub http_webhook: Option<HttpWebhookOpts>,
 }
 
-pub fn launch_in(
+pub struct ReverseWsOpts {
+    pub listen_addr: String,
+}
+
+pub struct ForwardWsOpts {
+    pub url: String,
+    pub access_token: String,
+}
+
+pub struct HttpApiOpts {
+    pub base_url: String,
+    pub access_token: String,
+}
+
+pub struct HttpWebhookOpts {
+    pub listen_addr: String,
+    pub secret: String,
+    pub path: String,
+}
+
+/// 生产标准形态：反向 WS + token。
+pub fn launch(ws_port: u16, _web_port: u16, access_token: &str, self_id: i64) -> Result<HostProc> {
+    let ws = Workspace::new("host")?;
+    launch_with(
+        ws,
+        TransportConfig {
+            reverse_ws: Some(ReverseWsOpts {
+                listen_addr: format!("127.0.0.1:{ws_port}"),
+            }),
+            ..Default::default()
+        },
+        access_token,
+        self_id,
+    )
+}
+
+/// 传输矩阵通用拉起：按传入形态生成配置并 spawn 宿主。
+/// 返回的 HostProc.ws_port/web_port 由调用者从 opts 里带入。
+pub fn launch_with(
     ws: Workspace,
-    ws_port: u16,
-    web_port: u16,
+    transports: TransportConfig,
     access_token: &str,
     self_id: i64,
 ) -> Result<HostProc> {
+    let mut onebot = serde_json::Map::new();
+    let mut rev_port = 0u16;
+    let web_port = crate::alloc_port();
+
+    match transports.reverse_ws {
+        Some(o) => {
+            onebot.insert(
+                "reverse_ws".into(),
+                json!({"listen_addr": o.listen_addr, "access_token": access_token}),
+            );
+            rev_port = o
+                .listen_addr
+                .rsplit(':')
+                .next()
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(0);
+        }
+        None => {
+            onebot.insert(
+                "reverse_ws".into(),
+                json!({"listen_addr": format!("127.0.0.1:{web_port}"), "access_token": access_token}),
+            );
+        }
+    }
+    if let Some(o) = transports.forward_ws {
+        onebot.insert(
+            "forward_ws".into(),
+            json!({
+                "url": o.url,
+                "access_token": o.access_token,
+                "reconnect_backoff_start_secs": 1,
+                "reconnect_backoff_max_secs": 3,
+            }),
+        );
+    }
+    if let Some(o) = transports.http_api {
+        onebot.insert(
+            "http_api".into(),
+            json!({"base_url": o.base_url, "access_token": o.access_token, "timeout_secs": 10}),
+        );
+    }
+    if let Some(o) = transports.http_webhook {
+        onebot.insert(
+            "http_webhook".into(),
+            json!({"listen_addr": o.listen_addr, "secret": o.secret, "path": o.path}),
+        );
+    }
+
     let cfg = json!({
-        "onebot": {
-            "reverse_ws": {
-                "listen_addr": format!("127.0.0.1:{ws_port}"),
-                "access_token": access_token,
-            },
-        },
+        "onebot": onebot,
         "webui": {
             "listen_addr": format!("127.0.0.1:{web_port}"),
             "password": "e2e-test-pass",
@@ -52,7 +130,6 @@ pub fn launch_in(
             "external.configdump": {"enabled": true},
         },
     });
-    // data_dir = $CWD/data → CWD 是 ws.root
     let data_dir = ws.root.join("data");
     std::fs::create_dir_all(&data_dir).context("mkdir data")?;
     std::fs::write(
@@ -61,7 +138,6 @@ pub fn launch_in(
     )
     .context("write host config")?;
 
-    // 插件目录：符号链接真实二进制（load_dir 只认 nyanyabot-plugin-* 文件名）
     let plugins_dir = ws.root.join("plugins");
     std::fs::create_dir_all(&plugins_dir)?;
     for name in ["nyanyabot-plugin-echo", "nyanyabot-plugin-configdump"] {
@@ -73,15 +149,12 @@ pub fn launch_in(
     }
 
     let host_bin = ensure_bin("nyanyabot")?;
-    let envs = &[(
-        "RUST_LOG",
-        "nyanyabot=debug,nyanyabot_plugin_echo=debug,info",
-    )];
+    let envs = &[("RUST_LOG", "nyanyabot=debug,info")];
     let proc = ManagedProc::spawn(&ws, "nyanyabot", &host_bin, &[], Some(&ws.root), envs)?;
 
     Ok(HostProc {
         proc,
-        ws_port,
+        ws_port: rev_port,
         web_port,
         access_token: access_token.into(),
         self_id,
@@ -95,7 +168,6 @@ impl HostProc {
     }
 
     pub fn rev_ws_url(&self) -> String {
-        // token 是 e2e 里固定的 [A-Za-z0-9-] 串，无需百分号编码
         format!(
             "ws://127.0.0.1:{}/onebot/v11/ws?access_token={}",
             self.ws_port, self.access_token

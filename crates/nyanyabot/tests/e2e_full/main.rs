@@ -25,6 +25,7 @@
 mod fake_im;
 mod host;
 mod scenario_reversews;
+mod scenario_transports;
 
 pub use host::HostProc;
 
@@ -315,5 +316,21 @@ async fn scenario_reverse_ws_full_chain() {
     if let Err(e) = scenario_reversews::run().await {
         eprintln!("\n[scenario_reverse_ws_full_chain] 失败：{e:#}");
         panic!("反向WS全链场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_forward_ws_full_chain() {
+    if let Err(e) = scenario_transports::forward_ws().await {
+        eprintln!("\n[scenario_forward_ws_full_chain] 失败：{e:#}");
+        panic!("正向WS全链场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_http_api_webhook_full_chain() {
+    if let Err(e) = scenario_transports::http_api().await {
+        eprintln!("\n[scenario_http_api_webhook_full_chain] 失败：{e:#}");
+        panic!("HTTP API+Webhook 全链场景失败：{e:#}");
     }
 }
