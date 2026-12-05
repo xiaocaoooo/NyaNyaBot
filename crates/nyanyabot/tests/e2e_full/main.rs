@@ -330,16 +330,18 @@ pub fn ensure_external_bin(repo_dir: &str, bin_name: &str) -> Result<PathBuf> {
     // JSON lines 里找 compiler-artifact 的 executable 字段
     let mut found: Option<PathBuf> = None;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-            if v.get("reason").and_then(|r| r.as_str()) == Some("compiler-artifact")
-                && v.get("target").and_then(|t| t.get("name")).and_then(|n| n.as_str())
-                    == Some(bin_name)
-            {
-                if let Some(exe) = v.get("executable").and_then(|e| e.as_str()) {
-                    found = Some(PathBuf::from(exe));
-                    break;
-                }
-            }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("reason").and_then(|r| r.as_str()) == Some("compiler-artifact")
+            && v.get("target")
+                .and_then(|t| t.get("name"))
+                .and_then(|n| n.as_str())
+                == Some(bin_name)
+            && let Some(exe) = v.get("executable").and_then(|e| e.as_str())
+        {
+            found = Some(PathBuf::from(exe));
+            break;
         }
     }
     let bin = found.unwrap_or_else(|| dir.join("target").join("debug").join(bin_name));
