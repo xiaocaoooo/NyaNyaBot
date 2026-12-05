@@ -516,7 +516,7 @@ mod unsupported_action_tests {
 
         let milky = crate::protocol::milky::translate::translate_event(&milky_raw, 10_000)
             .expect("milky should translate");
-        let satori = crate::protocol::satori::translate::translate_event(&satori_raw, 10_000)
+        let satori = nyanyabot_connect::satori_translate::translate_event(&satori_raw, 10_000)
             .expect("satori should translate");
 
         for (name, ev) in [("milky", &milky), ("satori", &satori)] {

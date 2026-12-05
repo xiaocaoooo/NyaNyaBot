@@ -23,7 +23,7 @@
 //!
 //! `@satorijs/core` 的 `dispatch()` 会在 emit 之前用别名表改写 `session.type`，
 //! 所以**线上值永远是 `message-created`，`message` 永不出现**。详见
-//! [`translate::translate_event`]。
+//! [`nyanyabot_connect::satori_translate::translate_event`]。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,13 +43,11 @@ use super::{Capabilities, EventSink, ProtocolAdapter, ProtocolKind};
 use crate::onebot::ob11::ApiResponse;
 
 pub mod api;
-pub mod element;
-pub mod translate;
 
 mod response;
 
 pub use api::SatoriApi;
-pub use element::Element;
+pub use nyanyabot_connect::satori_translate::Element;
 
 /// `EVENT`
 const OP_EVENT: i64 = 0;
@@ -108,7 +106,7 @@ impl SatoriAdapter {
             if settings.self_id.trim().is_empty() {
                 0
             } else {
-                translate::id_from_str(&settings.self_id)
+                nyanyabot_connect::satori_translate::id_from_str(&settings.self_id)
             }
         });
         Self {
@@ -154,10 +152,10 @@ impl SatoriAdapter {
         let Some(user_id) = body.get("user_id").cloned() else {
             return Ok(Value::Object(body));
         };
-        if user_id.is_null() || translate::js_string(&user_id).is_empty() {
+        if user_id.is_null() || nyanyabot_connect::satori_translate::js_string(&user_id).is_empty() {
             bail!("satori: send_private_msg requires a non-empty user_id");
         }
-        let user_id_text = translate::js_string(&user_id);
+        let user_id_text = nyanyabot_connect::satori_translate::js_string(&user_id);
         let response = self
             .api
             .call("user.channel.create", json!({ "user_id": user_id_text }))
@@ -172,7 +170,7 @@ impl SatoriAdapter {
         let channel_id = response
             .data
             .get("id")
-            .map(translate::js_string)
+            .map(nyanyabot_connect::satori_translate::js_string)
             .unwrap_or_default();
         if channel_id.is_empty() {
             bail!("satori: user.channel.create returned no channel id for user {user_id_text}");
@@ -273,7 +271,7 @@ impl SatoriAdapter {
                     if let Some(event_sn) = body.get("sn").and_then(Value::as_i64) {
                         *sn = event_sn;
                     }
-                    match translate::translate_event(&body, self.self_id) {
+                    match nyanyabot_connect::satori_translate::translate_event(&body, self.self_id) {
                         Some(event) => sink(event),
                         None => debug!(event = %body, "satori: dropped non-object event body"),
                     }
@@ -316,7 +314,7 @@ impl ProtocolAdapter for SatoriAdapter {
     }
 
     async fn call(&self, _self_id: i64, action: &str, params: Value) -> Result<ApiResponse> {
-        let (method, body) = match translate::translate_action(action, &params) {
+        let (method, body) = match nyanyabot_connect::satori_translate::translate_action(action, &params) {
             Ok(v) => v,
             // 协议不支持：归一化成结构化失败，而不是抛 Err 变成 gRPC 异常
             Err(err) if super::is_unsupported_action(&err) => {
@@ -444,7 +442,7 @@ mod tests {
     #[test]
     fn non_numeric_self_id_is_hashed() {
         let adapter = SatoriAdapter::new(&settings("http://127.0.0.1:5140", "bot-abc"));
-        assert_eq!(adapter.self_id(), translate::id_from_str("bot-abc"));
+        assert_eq!(adapter.self_id(), nyanyabot_connect::satori_translate::id_from_str("bot-abc"));
         assert_eq!(adapter.bot_ids(), vec![adapter.self_id()]);
     }
 

@@ -20,7 +20,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::translate::{
+use nyanyabot_connect::satori_translate::{
     CHANNEL_DIRECT, channel_type_number, elements_to_segments, extract_elements,
     first_non_empty, id_from_str, js_string, segments_to_cq, sender_object,
 };
