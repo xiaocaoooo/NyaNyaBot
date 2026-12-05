@@ -26,6 +26,7 @@ mod fake_im;
 mod host;
 mod scenario_connect;
 mod scenario_lifecycle;
+mod scenario_messages;
 mod scenario_personas;
 mod scenario_reversews;
 mod scenario_transports;
@@ -423,5 +424,13 @@ async fn scenario_personas_five_platforms() {
     if let Err(e) = serial(scenario_personas::run()).await {
         eprintln!("\n[scenario_personas_five_platforms] 失败：{e:#}");
         panic!("5平台人格场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_message_shapes() {
+    if let Err(e) = serial(scenario_messages::run()).await {
+        eprintln!("\n[scenario_message_shapes] 失败：{e:#}");
+        panic!("消息形态场景失败：{e:#}");
     }
 }
