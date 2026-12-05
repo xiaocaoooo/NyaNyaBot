@@ -27,15 +27,23 @@ jobs:
           ref: main
           path: NyaNyaBotConnect
 
+      - name: Checkout nyanyabot-proto（gRPC 协议 crate）
+        uses: actions/checkout@v4
+        with:
+          repository: xiaocaoooo/nyanyabot-proto
+          ref: main
+          path: nyanyabot-proto
+
       - name: 重接线 path 依赖（CI 目录布局）
-        # 本地布局：amiahana-milky/{NyaNyaBot-wt, NyaNyaBotConnect} 兄弟目录，
-        # Cargo.toml 写的是 ../../../NyaNyaBotConnect。
-        # CI 布局：两个仓库都在 workspace 下，Connect 在 ./NyaNyaBotConnect。
-        # 用 sed 改写相对路径后，Cargo.lock 会随同一路径依赖重解析，不影响本地。
+        # 本地布局：amiahana-milky/{NyaNyaBot-wt, NyaNyaBotConnect, nyanyabot-proto}
+        #   - crates/nyanyabot 到 Connect：../../../NyaNyaBotConnect
+        #   - workspace 根到 proto：../nyanyabot-proto（仓库外上一级）
+        # CI 布局：三个仓库都在 workspace 下，全部重写为仓库内相对路径。
         run: |
-          grep -n 'nyanyabot-connect' crates/nyanyabot/Cargo.toml
           sed -i 's|path = "../../../NyaNyaBotConnect"|path = "../../NyaNyaBotConnect"|' crates/nyanyabot/Cargo.toml
-          grep -n 'nyanyabot-connect' crates/nyanyabot/Cargo.toml
+          sed -i 's|path = "../nyanyabot-proto"|path = "nyanyabot-proto"|' Cargo.toml
+          grep -n 'path = ' crates/nyanyabot/Cargo.toml | grep -v main.rs
+          grep -n 'nyanyabot-proto' Cargo.toml
 
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
@@ -48,6 +56,7 @@ jobs:
           workspaces: |
             .
             NyaNyaBotConnect
+            nyanyabot-proto
 
       - name: Postgres（可选日志测试）
         # postgres_logs 测试连不上 PG 会自动 skip；起一个让它真正跑起来。
