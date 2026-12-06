@@ -154,12 +154,28 @@ impl Server {
         action: &str,
         params: Value,
     ) -> Result<ApiResponse> {
-        let session = self
-            .sessions
-            .read()
-            .get(&self_id)
-            .cloned()
-            .ok_or_else(|| anyhow!("bot not connected: {self_id}"))?;
+        // 【identified 竞态防护】反向 WS 的 bot 注册发生在「识别查询」
+        // （get_login_info→get_group_list）完成之后；而入站事件在这之前就
+        // 可能到达并触发插件的出站 call（生产形态：IM 端连接后用户立即
+        // 发消息）。旧实现立即 bail("bot not connected") 导致回显静默
+        // 丢失——黑盒 E2E 在 2 核 CI 上稳定复现（command matched 后
+        // 38ms 才 identified）。
+        //
+        // 修复：未注册时等待短暂窗口（识别是毫秒级的本地往返），
+        // 每 25ms 轮询一次，2s 上限后仍无则按原语义报错。
+        const IDENTIFY_WAIT: Duration = Duration::from_secs(2);
+        const POLL: Duration = Duration::from_millis(25);
+
+        let deadline = tokio::time::Instant::now() + IDENTIFY_WAIT;
+        let session = loop {
+            if let Some(session) = self.sessions.read().get(&self_id).cloned() {
+                break session;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                bail!("bot not connected: {self_id}");
+            }
+            tokio::time::sleep(POLL).await;
+        };
         call_raw(&session, action, params, Some(self.stats.clone())).await
     }
 
