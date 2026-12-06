@@ -4,6 +4,7 @@ members = [
     "crates/nyanyabot",
     "crates/nyanyabot-plugin-builtin-status",
     "crates/nyanyabot-plugin-echo",
+    "crates/nyanyabot-plugin-e2eprobe",
     "crates/nyanyabot-plugin-cron",
     "crates/nyanyabot-plugin-configdump",
     "crates/xtask",

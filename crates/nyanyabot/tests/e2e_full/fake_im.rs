@@ -23,7 +23,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
-use axum::routing::get;
+use axum::routing::{get, post};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -53,9 +53,21 @@ pub struct ImHandle {
     /// 心跳控制：true = 主动推 lifecycle 心跳。
     pub heartbeat: Arc<std::sync::atomic::AtomicBool>,
     pub self_id: i64,
+    /// 正向 WS server 的已连 client 计数（实例级，测试并行不互相污染）。
+    pub forward_clients: Arc<std::sync::atomic::AtomicUsize>,
+    /// 正向 WS 的事件广播通道（实例级）。
+    pub forward_event_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Value>>>>,
+    /// 平台人格：get_version_info 应答时用的 app_name（默认 "FakeIM"）。
+    /// 5 平台人格场景用它模拟 NapCat/Lagrange 等各家的版本指纹。
+    pub persona_app_name: Arc<Mutex<String>>,
 }
 
 impl ImHandle {
+    /// 换上平台人格：后续 get_version_info 的应答 app_name 换成指定平台。
+    pub fn set_persona_app_name(&self, name: &str) {
+        *self.persona_app_name.lock().unwrap() = name.to_string();
+    }
+
     pub fn record_snapshot(&self) -> ImRecord {
         let g = self.record.lock().unwrap();
         ImRecord {
@@ -70,6 +82,49 @@ impl ImHandle {
 
     pub fn next_msg_id(&self) -> i64 {
         self.next_message_id.fetch_add(1, Ordering::SeqCst) + 1000
+    }
+
+    /// 反向形态构造（FakeIM 作为 client 连宿主）：无 forward 计数/广播态。
+    pub fn for_reverse(self_id: i64) -> Self {
+        Self {
+            record: Arc::new(Mutex::new(ImRecord::default())),
+            next_message_id: Arc::new(AtomicI64::new(0)),
+            heartbeat: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            self_id,
+            forward_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            forward_event_tx: Arc::new(Mutex::new(None)),
+            persona_app_name: Arc::new(Mutex::new("FakeIM".to_string())),
+        }
+    }
+
+    /// 正向形态专用构造：带实例级的 client 计数与广播通道
+    /// （每个 FakeIM 实例独立，多场景并行不互相污染）。
+    pub fn for_forward(self_id: i64) -> Self {
+        Self {
+            record: Arc::new(Mutex::new(ImRecord::default())),
+            next_message_id: Arc::new(AtomicI64::new(0)),
+            heartbeat: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            self_id,
+            forward_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            forward_event_tx: Arc::new(Mutex::new(None)),
+            persona_app_name: Arc::new(Mutex::new("FakeIM".to_string())),
+        }
+    }
+
+    /// 是否已有 client 连上我们的 WS server（宿主/Connect connect 的信号）。
+    pub fn has_ws_client(&self) -> bool {
+        self.forward_clients.load(Ordering::SeqCst) > 0
+    }
+
+    /// 向连着的宿主广播事件（server→client 推送语义，实例级通道）。
+    pub fn broadcast(&self, event: Value) -> anyhow::Result<()> {
+        let tx = self.forward_event_tx.lock().unwrap().clone();
+        let Some(tx) = tx else {
+            anyhow::bail!("没有宿主连上模拟器正向 WS");
+        };
+        tx.send(event)
+            .map_err(|e| anyhow::anyhow!("broadcast send: {e}"))?;
+        Ok(())
     }
 }
 
@@ -86,7 +141,8 @@ pub fn generic_version_info() -> Value {
     })
 }
 
-fn persona_dispatch(msg: Value, handle: &ImHandle) -> Value {
+pub fn persona_dispatch(msg: Value, handle: &ImHandle) -> Value {
+    let persona = handle.persona_app_name.lock().unwrap().clone();
     let action = msg
         .get("action")
         .and_then(Value::as_str)
@@ -101,7 +157,11 @@ fn persona_dispatch(msg: Value, handle: &ImHandle) -> Value {
 
     let retcode = 0;
     let data: Value = match action.as_str() {
-        "get_version_info" | "get_version" => generic_version_info(),
+        "get_version_info" | "get_version" => {
+            let mut v = generic_version_info();
+            v["app_name"] = Value::String(persona);
+            v
+        }
         "get_login_info" | "get_login" => json!({"user_id": handle.self_id, "nickname": "FakeIM"}),
         "send_msg" | "send_private_msg" | "send_group_msg" => {
             let mid = handle.next_msg_id();
@@ -177,6 +237,9 @@ async fn ws_upgrade(
 
 async fn ws_session(socket: WebSocket, handle: ImHandle) {
     let (mut sender, mut receiver) = socket.split();
+    handle.forward_clients.fetch_add(1, Ordering::SeqCst);
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Value>();
+    *handle.forward_event_tx.lock().unwrap() = Some(ev_tx);
     // 心跳任务：每 30s 推 lifecycle（模拟真实 IM 的 keepalive）
     let (hb_tx, mut hb_rx) = mpsc::channel::<Value>(8);
     let hb_handle = handle.clone();
@@ -219,8 +282,65 @@ async fn ws_session(socket: WebSocket, handle: ImHandle) {
                     break;
                 }
             }
+            ev = ev_rx.recv() => {
+                let Some(ev) = ev else { break };
+                if sender
+                    .send(Message::Text(ev.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
         }
     }
+    handle.forward_clients.fetch_sub(1, Ordering::SeqCst);
+}
+
+// ---------------------------------------------------------------------------
+// HTTP API 形态：宿主 HttpApi 主动 POST 到我们（模拟器是 HTTP server）
+// 路由：POST {base}/<action>，body=params，回 {status,retcode,data,echo}
+// ---------------------------------------------------------------------------
+
+pub async fn serve_http_api(handle: ImHandle) -> anyhow::Result<(u16, ImHandle)> {
+    let port = crate::alloc_port();
+    let state = SimState {
+        handle: handle.clone(),
+    };
+    let app = Router::new()
+        .route("/{*action}", post(http_action))
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok((port, handle))
+}
+
+async fn http_action(
+    State(state): State<SimState>,
+    axum::extract::Path(action): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Json<Value> {
+    // 鉴权语义与真实 IM 一致：Authorization: Bearer <token>
+    // （token 由宿主配置决定；模拟器不校验值——那是宿主的职责，
+    //  这里只需要确认宿主真的带头了）
+    let has_auth = headers
+        .get("authorization")
+        .map(|v| {
+            v.to_str()
+                .map(|t| t.starts_with("Bearer "))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let params: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let mut msg = json!({"action": action, "params": params});
+    if has_auth {
+        msg["echo"] = json!("http-e2e");
+    }
+    let reply = persona_dispatch(msg, &state.handle);
+    axum::response::Json(reply)
 }
 
 // ---------------------------------------------------------------------------
@@ -269,6 +389,9 @@ impl ReverseWsClient {
             next_message_id: Arc::new(AtomicI64::new(0)),
             heartbeat: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             self_id,
+            forward_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            forward_event_tx: Arc::new(Mutex::new(None)),
+            persona_app_name: Arc::new(Mutex::new("FakeIM".to_string())),
         };
         let (inbox_tx, inbox) = mpsc::channel(64);
         Ok(Self {
@@ -300,11 +423,24 @@ pub mod ev {
     use serde_json::{Value, json};
 
     pub fn group_message(self_id: i64, group_id: i64, user_id: i64, text: &str) -> Value {
+        group_message_with_seq(self_id, group_id, user_id, text, rand_id())
+    }
+
+    /// 带 real_seq 的群消息（chatlog 落库的唯一键组分之一；吞吐场景
+    /// 必须每条不同，否则被 UNIQUE(group_id, real_seq) 合并）。
+    pub fn group_message_with_seq(
+        self_id: i64,
+        group_id: i64,
+        user_id: i64,
+        text: &str,
+        real_seq: i64,
+    ) -> Value {
         json!({
             "post_type": "message",
             "message_type": "group",
             "sub_type": "normal",
             "message_id": rand_id(),
+            "real_seq": real_seq,
             "user_id": user_id,
             "group_id": group_id,
             "self_id": self_id,
@@ -370,5 +506,92 @@ pub mod ev {
         use std::sync::atomic::{AtomicI64, Ordering};
         static SEQ: AtomicI64 = AtomicI64::new(5000);
         SEQ.fetch_add(1, Ordering::SeqCst)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 共用泵：FakeIM 作为反向 WS client 连宿主（应答 action + 推事件）
+// ---------------------------------------------------------------------------
+
+pub struct RevWsLink {
+    pub handle: ImHandle,
+    push_tx: tokio::sync::mpsc::UnboundedSender<Value>,
+    close_tx: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+/// 连上宿主反向 WS 并起应答泵；返回可推事件/主动关的驱动句柄。
+pub async fn rev_ws_pump(url: &str, handle: ImHandle) -> anyhow::Result<RevWsLink> {
+    let (ws, _resp) = tokio_tungstenite::connect_async(url).await?;
+    let h = handle.clone();
+    let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let (close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (mut ws_tx, mut ws_rx) = ws.split();
+
+    let h_in = h.clone();
+    tokio::spawn(async move {
+        use tokio_tungstenite::tungstenite::Message;
+        loop {
+            tokio::select! {
+                frame = ws_rx.next() => {
+                    let Some(Ok(Message::Text(txt))) = frame else { break };
+                    let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
+                    let reply = crate::fake_im::answer_with(&h_in, v).await;
+                    if ws_tx.send(Message::Text(reply.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+                ev = push_rx.recv() => {
+                    let Some(ev) = ev else { break };
+                    if ws_tx.send(Message::Text(ev.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ = close_rx.recv() => {
+                    let _ = ws_tx.close().await;
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok(RevWsLink {
+        handle,
+        push_tx,
+        close_tx,
+    })
+}
+
+impl RevWsLink {
+    /// 等宿主完成 bot identified（宿主发出 get_login_info 并收到应答）。
+    ///
+    /// 生产级竞态防护：宿主的出站 call 按 self_id 查连接表，而注册发生在
+    /// identified 之后；识别未完时发起 call 会被静默丢弃（e2e 在 ubuntu
+    /// 2 核上抓出：command matched 后 38ms 才 identified，echo 的
+    /// send_group_msg 全丢）。生产中 IM 慢识别 + 用户立即发消息同样会踩。
+    pub async fn wait_identified(&self) -> anyhow::Result<()> {
+        let h = self.handle.clone();
+        crate::eventually(
+            "宿主 bot identified（get_login_info 已应答）",
+            Duration::from_secs(20),
+            Duration::from_millis(200),
+            move || {
+                h.record_snapshot()
+                    .calls
+                    .iter()
+                    .any(|c| c.action == "get_login_info")
+                    .then_some(())
+            },
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    pub async fn push(&self, event: Value) -> anyhow::Result<()> {
+        self.push_tx.send(event).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    pub async fn close(&self) {
+        let _ = self.close_tx.send(());
     }
 }

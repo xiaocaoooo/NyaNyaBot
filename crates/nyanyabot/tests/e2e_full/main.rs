@@ -24,9 +24,28 @@
 
 mod fake_im;
 mod host;
+mod scenario_connect;
+mod scenario_lifecycle;
+mod scenario_messages;
+mod scenario_persist;
+mod scenario_personas;
 mod scenario_reversews;
+mod scenario_transports;
 
 pub use host::HostProc;
+
+/// e2e 场景全局串行锁。每个场景要拉起真实宿主 + 插件子进程（生产形态），
+/// 并行会互相抢端口探测与 CPU；用户已确认 CI 速度不敏感，稳定优先。
+static E2E_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 串行化执行一个场景（panic/Err 全路径都保证锁释放）。
+pub async fn serial<F, T>(f: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let _guard = E2E_SERIAL.lock().await;
+    f.await
+}
 
 use std::net::{TcpListener as StdTcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -279,6 +298,57 @@ pub fn ensure_bin(name: &str) -> Result<PathBuf> {
     Ok(bin)
 }
 
+/// 外部仓库的二进制（如 nyanyabot-connect 是独立仓库）：
+/// 位置 = `CONNECT_DIR`（CI 由 workflow 提供）或宿主兄弟目录（本地布局）。
+/// **每次都跑 cargo build**：外部仓库不在宿主 workspace，宿主构建不会带动它，
+/// 旧二进制会静默跑旧逻辑（e2e 调试时踩过：日志修复不生效）。
+pub fn ensure_external_bin(repo_dir: &str, bin_name: &str) -> Result<PathBuf> {
+    let dir = std::env::var("CONNECT_DIR")
+        .ok()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root().parent().unwrap().join(repo_dir));
+    anyhow::ensure!(
+        dir.join("Cargo.toml").exists(),
+        "外部仓库不存在：{}",
+        dir.display()
+    );
+    // 用 --message-format=json 拿「真实产物路径」——cargo 可能因环境里的
+    // CARGO_TARGET_DIR / workspaces 布局把产物放到别处，猜路径在 CI 上
+    // 翻过车（构建成功但预期路径没有文件）。
+    let out = Command::new(env!("CARGO"))
+        .args(["build", "--bin", bin_name, "--message-format=json"])
+        .current_dir(&dir)
+        .output()
+        .with_context(|| format!("cargo build in {}", dir.display()))?;
+    if !out.status.success() {
+        bail!(
+            "构建 {bin_name} 失败（{}）：{}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // JSON lines 里找 compiler-artifact 的 executable 字段
+    let mut found: Option<PathBuf> = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("reason").and_then(|r| r.as_str()) == Some("compiler-artifact")
+            && v.get("target")
+                .and_then(|t| t.get("name"))
+                .and_then(|n| n.as_str())
+                == Some(bin_name)
+            && let Some(exe) = v.get("executable").and_then(|e| e.as_str())
+        {
+            found = Some(PathBuf::from(exe));
+            break;
+        }
+    }
+    let bin = found.unwrap_or_else(|| dir.join("target").join("debug").join(bin_name));
+    anyhow::ensure!(bin.exists(), "二进制未出现在 {}", bin.display());
+    Ok(bin)
+}
+
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -312,8 +382,96 @@ pub async fn eventually<T>(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scenario_reverse_ws_full_chain() {
-    if let Err(e) = scenario_reversews::run().await {
+    if let Err(e) = serial(scenario_reversews::run()).await {
         eprintln!("\n[scenario_reverse_ws_full_chain] 失败：{e:#}");
         panic!("反向WS全链场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_forward_ws_full_chain() {
+    if let Err(e) = serial(scenario_transports::forward_ws()).await {
+        eprintln!("\n[scenario_forward_ws_full_chain] 失败：{e:#}");
+        panic!("正向WS全链场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_http_api_webhook_full_chain() {
+    if let Err(e) = serial(scenario_transports::http_api()).await {
+        eprintln!("\n[scenario_http_api_webhook_full_chain] 失败：{e:#}");
+        panic!("HTTP API+Webhook 全链场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_connect_noise_full_chain() {
+    if let Err(e) = serial(scenario_connect::run()).await {
+        eprintln!("\n[scenario_connect_noise_full_chain] 失败：{e:#}");
+        panic!("Connect Noise 全链场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_lifecycle_wrong_token() {
+    if let Err(e) = serial(scenario_lifecycle::wrong_token_rejected()).await {
+        eprintln!("\n[scenario_lifecycle_wrong_token] 失败：{e:#}");
+        panic!("错误token拒绝场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_lifecycle_reconnect() {
+    if let Err(e) = serial(scenario_lifecycle::reconnect_after_drop()).await {
+        eprintln!("\n[scenario_lifecycle_reconnect] 失败：{e:#}");
+        panic!("断线重连场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_lifecycle_dual_bots() {
+    if let Err(e) = serial(scenario_lifecycle::dual_bots()).await {
+        eprintln!("\n[scenario_lifecycle_dual_bots] 失败：{e:#}");
+        panic!("双bot共存场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_lifecycle_heartbeat_timeout() {
+    if let Err(e) = serial(scenario_lifecycle::heartbeat_timeout()).await {
+        eprintln!("\n[scenario_lifecycle_heartbeat_timeout] 失败：{e:#}");
+        panic!("心跳超时断链场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_personas_five_platforms() {
+    if let Err(e) = serial(scenario_personas::run()).await {
+        eprintln!("\n[scenario_personas_five_platforms] 失败：{e:#}");
+        panic!("5平台人格场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_message_shapes() {
+    if let Err(e) = serial(scenario_messages::run()).await {
+        eprintln!("\n[scenario_message_shapes] 失败：{e:#}");
+        panic!("消息形态场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_persist_postgres() {
+    if let Err(e) = serial(scenario_persist::persist_pg()).await {
+        eprintln!("\n[scenario_persist_postgres] 失败：{e:#}");
+        panic!("PG 落库场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_throughput_1000() {
+    if let Err(e) = serial(scenario_persist::throughput_1000()).await {
+        eprintln!("\n[scenario_throughput_1000] 失败：{e:#}");
+        panic!("千条吞吐场景失败：{e:#}");
     }
 }
