@@ -27,6 +27,7 @@ mod host;
 mod scenario_connect;
 mod scenario_lifecycle;
 mod scenario_messages;
+mod scenario_plugin_ecosystem;
 mod scenario_persist;
 mod scenario_personas;
 mod scenario_reversews;
@@ -473,5 +474,21 @@ async fn scenario_throughput_1000() {
     if let Err(e) = serial(scenario_persist::throughput_1000()).await {
         eprintln!("\n[scenario_throughput_1000] 失败：{e:#}");
         panic!("千条吞吐场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_plugin_ecosystem() {
+    if let Err(e) = serial(scenario_plugin_ecosystem::run()).await {
+        eprintln!("\n[scenario_plugin_ecosystem] 失败：{e:#}");
+        panic!("插件生态场景组失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_plugin_cron() {
+    if let Err(e) = serial(scenario_plugin_ecosystem::cron_registered()).await {
+        eprintln!("\n[scenario_plugin_cron] 失败：{e:#}");
+        panic!("cron 注册场景失败：{e:#}");
     }
 }

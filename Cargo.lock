@@ -1555,6 +1555,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nyanyabot-plugin-e2efull"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "nyanyabot-proto",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "nyanyabot-plugin-e2eprobe"
 version = "0.1.0"
 dependencies = [
