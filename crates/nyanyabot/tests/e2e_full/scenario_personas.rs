@@ -121,7 +121,20 @@ async fn run_one(p: &Persona) -> anyhow::Result<()> {
         },
     )
     .await
-    .with_context(|| format!("[{}] 回显未到达", p.app_name))?;
+    .map_err(|e| {
+        host.proc.dump_tail(60);
+        eprintln!(
+            "[personas] {} 模拟器已录 action：{:?}",
+            p.app_name,
+            handle
+                .record_snapshot()
+                .calls
+                .iter()
+                .map(|c| c.action.clone())
+                .collect::<Vec<_>>()
+        );
+        anyhow::anyhow!("[{}] 回显未到达：{e}", p.app_name)
+    })?;
 
     // 2) 探测断言：回显触发的 call 已让宿主完成 get_version_info（人格应答）
     let h2 = handle.clone();

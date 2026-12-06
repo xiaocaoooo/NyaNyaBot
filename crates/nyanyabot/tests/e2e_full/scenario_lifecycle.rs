@@ -80,12 +80,12 @@ pub async fn reconnect_after_drop() -> anyhow::Result<()> {
 
     let url = format!("ws://127.0.0.1:{ws_port}/onebot/v11/ws?access_token=e2e-rev-token");
 
-    let result = reconnect_body(&url).await;
+    let result = reconnect_body(&url, Some(&host.proc)).await;
     let _ = host.proc.stop().await;
     result
 }
 
-async fn reconnect_body(url: &str) -> anyhow::Result<()> {
+async fn reconnect_body(url: &str, host_diag: Option<&crate::ManagedProc>) -> anyhow::Result<()> {
     // 第一次连接 + 发消息 + 断言
     {
         let im = tokio_tungstenite::connect_async(url)
@@ -97,7 +97,21 @@ async fn reconnect_body(url: &str) -> anyhow::Result<()> {
             .push_event_to_host(ev::group_message(10001, 20001, 30001, "/echo before drop"))
             .await
             .context("断线前发消息")?;
-        wait_echo_text(&handle, 20001, "e2e: before drop").await?;
+        if let Err(e) = wait_echo_text(&handle, 20001, "e2e: before drop").await {
+            if let Some(h) = host_diag {
+                h.dump_tail(60);
+            }
+            eprintln!(
+                "[reconnect] 第一段已录：{:?}",
+                handle
+                    .record_snapshot()
+                    .calls
+                    .iter()
+                    .map(|c| c.action.clone())
+                    .collect::<Vec<_>>()
+            );
+            return Err(e);
+        }
         handle.drop_connection().await; // 主动断
     }
 
@@ -115,7 +129,21 @@ async fn reconnect_body(url: &str) -> anyhow::Result<()> {
             .push_event_to_host(ev::group_message(10001, 20001, 30002, "/echo after drop"))
             .await
             .context("重连后发消息")?;
-        wait_echo_text(&handle, 20001, "e2e: after drop").await?;
+        if let Err(e) = wait_echo_text(&handle, 20001, "e2e: after drop").await {
+            if let Some(h) = host_diag {
+                h.dump_tail(60);
+            }
+            eprintln!(
+                "[reconnect] 第二段已录：{:?}",
+                handle
+                    .record_snapshot()
+                    .calls
+                    .iter()
+                    .map(|c| c.action.clone())
+                    .collect::<Vec<_>>()
+            );
+            return Err(e);
+        }
         handle.drop_connection().await;
     }
     Ok(())
