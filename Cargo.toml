@@ -23,12 +23,10 @@ nyanyabot-proto = { path = "../nyanyabot-proto" }
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["macros", "ws"] }
-axum-extra = { version = "0.10", features = ["cookie"] }
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde", "clock"] }
 cron = "0.15"
-futures = "0.3"
 futures-util = "0.3"
 hex = "0.4"
 http = "1"
@@ -49,7 +47,6 @@ tokio-stream = "0.1"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 tonic = { version = "0.12", features = ["transport"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["fs", "trace", "cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
