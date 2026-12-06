@@ -2,9 +2,8 @@
 //!
 //! e2efull 的 exact 选择器事件作为断言面：
 //! 1. 私聊消息 → evf.msg.private 触发（fullev|msgprivate）
-//! 2. 群消息 → evf.msg.group 触发；message_sent **不**触发命令
-//!    （echo 的回显是宿主发出的 send → mock 侧无 message_sent 事件注入，
-//!     由我们直接推 message_sent 事件验证它到达 evf.msg_sent 但不触发命令）
+//! 2. 群消息 → evf.msg.group 触发；message_sent 到达事件监听但不触发命令
+//!    （直接推 message_sent 事件验证双语义）
 //! 3. notice.notify.poke（三段 key 最深层）→ evf.poke 触发
 //! 4. request(group_add) → e2eprobe 的 request 监听（evt.probe.request）
 //! 5. meta_event.lifecycle → evf.metalifecycle 触发
@@ -13,7 +12,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use serde_json::{Value, json};
 
 use crate::fake_im::ev;
@@ -211,12 +210,8 @@ async fn wait_probe(
     tag: &str,
     what: &str,
 ) -> anyhow::Result<Value> {
-    wait_probe_contains(handle, &format!("fullev|{tag}"), "", 90)
-        .await
-        .map(|v| {
-            let _ = what;
-            v
-        })
+    let _ = what;
+    wait_probe_contains(handle, &format!("fullev|{tag}"), "", 90).await
 }
 
 async fn wait_probe_contains(

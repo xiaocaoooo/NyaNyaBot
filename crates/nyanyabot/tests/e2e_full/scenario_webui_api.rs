@@ -14,10 +14,8 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use serde_json::{Value, json};
-
-use crate::fake_im::ev;
 
 /// 极简 HTTP 客户端（测试内已有同款风格；这里补 GET/PUT/带 Cookie 版本）。
 struct MiniHttp {
@@ -64,7 +62,13 @@ impl MiniHttp {
         let set_cookie = head
             .lines()
             .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
-            .map(|l| l.splitn(2, ':').nth(1).unwrap_or("").trim().to_string())
+            .map(|l: &str| {
+                l.split_once(':')
+                    .map(|x| x.1)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            })
             .unwrap_or_default();
         Ok((status, body.to_string(), set_cookie))
     }
@@ -201,8 +205,6 @@ async fn run_all(http: &MiniHttp) -> anyhow::Result<()> {
     let mut cfg_new = cfg_now.clone();
     cfg_new["plugins"]["external.e2efull"] = json!({"marker": "webui-v2"});
     // 同时注入反向WS链路（热更场景双断言：PUT 后插件收到 configure）
-    let handle = crate::fake_im::ImHandle::for_reverse(10001);
-    let rev_port_ws = crate::alloc_port();
     // 宿主已在跑且配置改不动监听地址（PUT 只热更插件区可安全改）——这里只 PUT 插件段
     let put_body = cfg_new;
     let (s, b) = http_auth
@@ -211,7 +213,7 @@ async fn run_all(http: &MiniHttp) -> anyhow::Result<()> {
     anyhow::ensure!(s == 200, "config PUT 应 200（{s}）：{b}");
 
     // B5 globals GET/PUT
-    let (s, b) = http_auth.get("/api/globals").await?;
+    let (s, _b) = http_auth.get("/api/globals").await?;
     anyhow::ensure!(s == 200, "globals GET 应 200（{s}）");
     let (s, _) = http_auth
         .put("/api/globals", &json!({}), &cookie_pair)
@@ -232,7 +234,7 @@ async fn run_all(http: &MiniHttp) -> anyhow::Result<()> {
     let (s, b) = http_auth.get("/api/plugins").await?;
     anyhow::ensure!(s == 200, "plugins 列表应 200（{s}）");
     anyhow::ensure!(b.contains("e2efull"), "插件列表应含 e2efull：{b}");
-    let (s, b) = http_auth
+    let (s, _b) = http_auth
         .get("/api/plugins/external.e2efull/config")
         .await?;
     anyhow::ensure!(s == 200, "插件 config GET 应 200（{s}）");

@@ -13,8 +13,9 @@
 //! - `evf.msg.group`：message.group —— 群消息（不含私聊）
 //! - `evf.msg.private`：message.private —— 私聊消息
 //! - `evf.msg_sent.group`：message_sent.group —— 自身发送（不触发命令的事件）
-//! - `evf.poke`：notice.notify.poke（三段 key 的最深层）
+//! - `evf.poke`：notice.notify（full key 只两段，sub_type 不参与）
 //! - `evf.metalifecycle`：meta_event.lifecycle
+//!
 //! 全部回发 `fullev|<id>|<摘要>` 到探针群 90001。
 //!
 //! cron：every 分钟回发 `fullcron|定时到点`

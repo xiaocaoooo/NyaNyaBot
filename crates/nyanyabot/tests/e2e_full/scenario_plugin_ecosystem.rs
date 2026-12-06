@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use serde_json::{Value, json};
 
 use crate::fake_im::ev;
@@ -353,7 +353,7 @@ pub async fn cron_registered() -> anyhow::Result<()> {
         || {
             std::fs::read_to_string(&log_path)
                 .map(|s| {
-                    let lines: Vec<String> = s.lines().map(|l| strip_ansi_line(l)).collect();
+                    let lines: Vec<String> = s.lines().map(strip_ansi_line).collect();
                     lines
                         .iter()
                         .any(|l| l.contains("plugin_id=external.e2efull") && l.contains("crons=1"))
