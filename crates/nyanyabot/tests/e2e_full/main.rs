@@ -25,15 +25,16 @@
 mod fake_im;
 mod host;
 mod scenario_connect;
+mod scenario_events;
 mod scenario_lifecycle;
 mod scenario_messages;
-mod scenario_plugin_ecosystem;
-mod scenario_webui_api;
-mod scenario_events;
 mod scenario_persist;
 mod scenario_personas;
+mod scenario_platform_ops;
+mod scenario_plugin_ecosystem;
 mod scenario_reversews;
 mod scenario_transports;
+mod scenario_webui_api;
 
 pub use host::HostProc;
 
@@ -508,5 +509,29 @@ async fn scenario_events_dispatch() {
     if let Err(e) = serial(scenario_events::run()).await {
         eprintln!("\n[scenario_events_dispatch] 失败：{e:#}");
         panic!("事件分发场景组失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_access_control() {
+    if let Err(e) = serial(scenario_platform_ops::access_control()).await {
+        eprintln!("\n[scenario_access_control] 失败：{e:#}");
+        panic!("权限与覆盖场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_dual_persona() {
+    if let Err(e) = serial(scenario_platform_ops::dual_persona()).await {
+        eprintln!("\n[scenario_dual_persona] 失败：{e:#}");
+        panic!("双bot人格场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_ops_resilience() {
+    if let Err(e) = serial(scenario_platform_ops::ops_resilience()).await {
+        eprintln!("\n[scenario_ops_resilience] 失败：{e:#}");
+        panic!("运维韧性场景失败：{e:#}");
     }
 }

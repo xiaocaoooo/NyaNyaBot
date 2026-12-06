@@ -105,7 +105,10 @@ pub async fn run() -> anyhow::Result<()> {
             "external.e2efull": {"enabled": true},
         },
     });
-    std::fs::write(data_dir.join("config.json"), serde_json::to_vec_pretty(&cfg)?)?;
+    std::fs::write(
+        data_dir.join("config.json"),
+        serde_json::to_vec_pretty(&cfg)?,
+    )?;
     let plugins_dir = ws.root.join("plugins");
     std::fs::create_dir_all(&plugins_dir)?;
     for name in [
@@ -121,12 +124,19 @@ pub async fn run() -> anyhow::Result<()> {
     }
     let host_bin = crate::ensure_bin("nyanyabot")?;
     let mut host = crate::ManagedProc::spawn(
-        &ws, "nyanyabot", &host_bin, &[], Some(&ws.root),
+        &ws,
+        "nyanyabot",
+        &host_bin,
+        &[],
+        Some(&ws.root),
         &[("RUST_LOG", "nyanyabot=info")],
     )?;
     crate::wait_port(web_port, "webui 端口", Duration::from_secs(30)).await?;
 
-    let http = MiniHttp { port: web_port, cookie: None };
+    let http = MiniHttp {
+        port: web_port,
+        cookie: None,
+    };
     let result = run_all(&http).await;
 
     let _ = host.stop().await;
@@ -143,13 +153,23 @@ async fn run_all(http: &MiniHttp) -> anyhow::Result<()> {
 
     // B1 错密码 401
     let (s, _, _) = http
-        .request("POST", "/api/auth/login", Some(&json!({"password": "WRONG"})), None)
+        .request(
+            "POST",
+            "/api/auth/login",
+            Some(&json!({"password": "WRONG"})),
+            None,
+        )
         .await?;
     anyhow::ensure!(s == 401, "错密码应 401（{s}）");
 
     // B2 正确登录 → set-cookie + status true
     let (s, _, cookie) = http
-        .request("POST", "/api/auth/login", Some(&json!({"password": "e2e-pass"})), None)
+        .request(
+            "POST",
+            "/api/auth/login",
+            Some(&json!({"password": "e2e-pass"})),
+            None,
+        )
         .await?;
     anyhow::ensure!(s == 200, "登录应 200（{s}）");
     anyhow::ensure!(
@@ -162,7 +182,10 @@ async fn run_all(http: &MiniHttp) -> anyhow::Result<()> {
         .map(str::trim)
         .unwrap_or_default()
         .to_string();
-    let http_auth = MiniHttp { port: http.port, cookie: Some(cookie_pair.clone()) };
+    let http_auth = MiniHttp {
+        port: http.port,
+        cookie: Some(cookie_pair.clone()),
+    };
 
     let (_, b) = http_auth.get("/api/auth/status").await?;
     anyhow::ensure!(b.contains("true"), "登录后 status 应 true：{b}");
@@ -209,10 +232,14 @@ async fn run_all(http: &MiniHttp) -> anyhow::Result<()> {
     let (s, b) = http_auth.get("/api/plugins").await?;
     anyhow::ensure!(s == 200, "plugins 列表应 200（{s}）");
     anyhow::ensure!(b.contains("e2efull"), "插件列表应含 e2efull：{b}");
-    let (s, b) = http_auth.get("/api/plugins/external.e2efull/config").await?;
+    let (s, b) = http_auth
+        .get("/api/plugins/external.e2efull/config")
+        .await?;
     anyhow::ensure!(s == 200, "插件 config GET 应 200（{s}）");
     // control 段
-    let (s, b) = http_auth.get("/api/plugins/external.e2efull/control").await?;
+    let (s, b) = http_auth
+        .get("/api/plugins/external.e2efull/control")
+        .await?;
     anyhow::ensure!(s == 200, "插件 control GET 应 200（{s}）");
     anyhow::ensure!(b.contains("enabled"), "control 应含 enabled：{b}");
 
@@ -222,7 +249,12 @@ async fn run_all(http: &MiniHttp) -> anyhow::Result<()> {
 
     // B9 logout → status false
     let (s, _, _) = http_auth
-        .request("POST", "/api/auth/logout", Some(&json!({})), Some(&cookie_pair))
+        .request(
+            "POST",
+            "/api/auth/logout",
+            Some(&json!({})),
+            Some(&cookie_pair),
+        )
         .await?;
     anyhow::ensure!(s == 200, "logout 应 200（{s}）");
     // logout 的语义可能是清服务端会话或清 cookie——status 用原 cookie 复查

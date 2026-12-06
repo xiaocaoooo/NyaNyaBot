@@ -14,7 +14,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::fake_im::ev;
 
@@ -93,7 +93,10 @@ pub async fn run() -> anyhow::Result<()> {
             "external.e2efull": {"enabled": true},
         },
     });
-    std::fs::write(data_dir.join("config.json"), serde_json::to_vec_pretty(&cfg)?)?;
+    std::fs::write(
+        data_dir.join("config.json"),
+        serde_json::to_vec_pretty(&cfg)?,
+    )?;
     let plugins_dir = ws.root.join("plugins");
     std::fs::create_dir_all(&plugins_dir)?;
     for name in [
@@ -158,7 +161,10 @@ async fn body(
                 .unwrap_or(false)
         })
         .count();
-    anyhow::ensure!(priv_count == 1, "群消息不应触发 msgprivate（count={priv_count}）");
+    anyhow::ensure!(
+        priv_count == 1,
+        "群消息不应触发 msgprivate（count={priv_count}）"
+    );
 
     // C3 message_sent：到达 evf.msg_sent 但**不**触发命令（echo 不回显它）
     let before = handle.record_snapshot().calls.len();
@@ -200,11 +206,17 @@ async fn body(
 }
 
 /// 等 e2efull 的探针回发（fullev|<tag>|…）到达探针群 90001。
-async fn wait_probe(handle: &crate::fake_im::ImHandle, tag: &str, what: &str) -> anyhow::Result<Value> {
-    wait_probe_contains(handle, &format!("fullev|{tag}"), "", 90).await.map(|v| {
-        let _ = what;
-        v
-    })
+async fn wait_probe(
+    handle: &crate::fake_im::ImHandle,
+    tag: &str,
+    what: &str,
+) -> anyhow::Result<Value> {
+    wait_probe_contains(handle, &format!("fullev|{tag}"), "", 90)
+        .await
+        .map(|v| {
+            let _ = what;
+            v
+        })
 }
 
 async fn wait_probe_contains(
@@ -222,7 +234,11 @@ async fn wait_probe_contains(
         Duration::from_millis(400),
         move || {
             h.record_snapshot().calls.iter().find_map(|c| {
-                let text = c.params.get("message").and_then(Value::as_str).unwrap_or("");
+                let text = c
+                    .params
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 if text.contains(&n) && (e.is_empty() || text.contains(&e)) {
                     Some(c.params.clone())
                 } else {

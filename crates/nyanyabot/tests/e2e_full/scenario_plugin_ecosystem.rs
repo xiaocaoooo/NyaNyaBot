@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::fake_im::ev;
 
@@ -46,11 +46,7 @@ pub async fn run() -> anyhow::Result<()> {
 }
 
 /// 公共 setup：带 e2efull + configdump 的宿主（指定 plugin_controls）。
-async fn setup(
-    tag: &str,
-    extra_controls: Value,
-    plugins_cfg: Value,
-) -> anyhow::Result<Setup> {
+async fn setup(tag: &str, extra_controls: Value, plugins_cfg: Value) -> anyhow::Result<Setup> {
     let ws_port = crate::alloc_port();
     let web_port = crate::alloc_port();
     let ws = crate::Workspace::new(tag)?;
@@ -79,7 +75,10 @@ async fn setup(
         },
         "plugin_controls": controls,
     });
-    std::fs::write(data_dir.join("config.json"), serde_json::to_vec_pretty(&cfg)?)?;
+    std::fs::write(
+        data_dir.join("config.json"),
+        serde_json::to_vec_pretty(&cfg)?,
+    )?;
     let plugins_dir = ws.root.join("plugins");
     std::fs::create_dir_all(&plugins_dir)?;
     for name in [
@@ -96,7 +95,11 @@ async fn setup(
     }
     let host_bin = crate::ensure_bin("nyanyabot")?;
     let host = crate::ManagedProc::spawn(
-        &ws, "nyanyabot", &host_bin, &[], Some(&ws.root),
+        &ws,
+        "nyanyabot",
+        &host_bin,
+        &[],
+        Some(&ws.root),
         &[("RUST_LOG", "nyanyabot=debug,info")],
     )?;
     crate::wait_port(ws_port, "宿主反向WS端口", Duration::from_secs(30)).await?;
@@ -147,16 +150,25 @@ async fn wait_send_contains(
 ) -> anyhow::Result<Value> {
     let h = handle.clone();
     let n = needle.to_string();
-    crate::eventually(what, Duration::from_secs(90), Duration::from_millis(400), move || {
-        h.record_snapshot().calls.iter().find_map(|c| {
-            let text = c.params.get("message").and_then(|m| m.as_str()).unwrap_or("");
-            if text.contains(&n) {
-                Some(c.params.clone())
-            } else {
-                None
-            }
-        })
-    })
+    crate::eventually(
+        what,
+        Duration::from_secs(90),
+        Duration::from_millis(400),
+        move || {
+            h.record_snapshot().calls.iter().find_map(|c| {
+                let text = c
+                    .params
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("");
+                if text.contains(&n) {
+                    Some(c.params.clone())
+                } else {
+                    None
+                }
+            })
+        },
+    )
     .await
 }
 
@@ -168,7 +180,11 @@ async fn private_command() -> anyhow::Result<()> {
     let s = setup("a_priv", json!({}), json!({"marker": "pm"})).await?;
 
     s.link
-        .push(ev::private_message(10001, 40030, "/full_priv hello private"))
+        .push(ev::private_message(
+            10001,
+            40030,
+            "/full_priv hello private",
+        ))
         .await?;
 
     let out = wait_send_contains(&s.handle, "full|priv|", "私聊命令回发").await?;
@@ -188,16 +204,18 @@ async fn dependency_call() -> anyhow::Result<()> {
     let s = setup("a_dep", json!({}), json!({})).await?;
 
     s.link
-        .push(ev::group_message(10001, 20001, 30001, "/full_dep configdump.snapshot"))
+        .push(ev::group_message(
+            10001,
+            20001,
+            30001,
+            "/full_dep configdump.snapshot",
+        ))
         .await?;
 
     // 断言：configdump 的导出方法调用成功（依赖已在 descriptor 声明）
     let out = wait_send_contains(&s.handle, "full|dep|", "依赖调用回发").await?;
     let text = out.get("message").and_then(Value::as_str).unwrap_or("");
-    anyhow::ensure!(
-        text.contains("Ok("),
-        "configdump 依赖调用应成功：{text}"
-    );
+    anyhow::ensure!(text.contains("Ok("), "configdump 依赖调用应成功：{text}");
     anyhow::ensure!(!text.contains("NotFound"), "导出方法未找到：{text}");
 
     s.teardown().await;
@@ -282,10 +300,13 @@ async fn prefix_override() -> anyhow::Result<()> {
         .await?;
     tokio::time::sleep(Duration::from_millis(800)).await;
     let snap = s.handle.record_snapshot();
-    let leaked = snap
-        .calls
-        .iter()
-        .any(|c| c.params.get("message").and_then(Value::as_str).unwrap_or("").contains("full|stat|"));
+    let leaked = snap.calls.iter().any(|c| {
+        c.params
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("full|stat|")
+    });
     anyhow::ensure!(!leaked, "旧前缀 / 仍能触发命令——前缀覆盖没生效");
 
     // 新前缀 !：应触发
@@ -332,11 +353,10 @@ pub async fn cron_registered() -> anyhow::Result<()> {
         || {
             std::fs::read_to_string(&log_path)
                 .map(|s| {
-                    let lines: Vec<String> =
-                        s.lines().map(|l| strip_ansi_line(l)).collect();
-                    lines.iter().any(|l| {
-                        l.contains("plugin_id=external.e2efull") && l.contains("crons=1")
-                    })
+                    let lines: Vec<String> = s.lines().map(|l| strip_ansi_line(l)).collect();
+                    lines
+                        .iter()
+                        .any(|l| l.contains("plugin_id=external.e2efull") && l.contains("crons=1"))
                 })
                 .unwrap_or(false)
                 .then_some(())

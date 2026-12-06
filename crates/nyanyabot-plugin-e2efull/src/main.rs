@@ -25,8 +25,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use nyanyabot_proto::{
-    CommandListener, CommandMatch, ConfigSpec, CronListener, Descriptor, EventListener,
-    ExportSpec, HandleResult, HostClient, Plugin, StructuredError, run_plugin_with_host,
+    CommandListener, CommandMatch, ConfigSpec, CronListener, Descriptor, EventListener, ExportSpec,
+    HandleResult, HostClient, Plugin, StructuredError, run_plugin_with_host,
 };
 use parking_lot::RwLock as SyncRwLock;
 use serde_json::{Value, json};
@@ -248,8 +248,13 @@ impl E2eFullPlugin {
     }
 
     async fn reply(&self, event_raw: &Value, text: String, trace_id: &str) {
-        let Some(mut host) = self.host().await else { return };
-        let self_id = event_raw.get("self_id").and_then(Value::as_i64).unwrap_or(0);
+        let Some(mut host) = self.host().await else {
+            return;
+        };
+        let self_id = event_raw
+            .get("self_id")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
         let msg_type = event_raw
             .get("message_type")
             .and_then(Value::as_str)
@@ -292,7 +297,10 @@ impl E2eFullPlugin {
         let Some(mut host) = self.host().await else {
             return Ok(HandleResult::default());
         };
-        let text = event_raw.get("content").and_then(Value::as_str).unwrap_or("");
+        let text = event_raw
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         // 斜杠容错（与 e2eprobe 同款：content 注入路径对消息形态有差异）
         let t = text.trim().strip_prefix('/').unwrap_or(text.trim());
         let method = t
@@ -319,7 +327,8 @@ impl E2eFullPlugin {
         trace_id: &str,
     ) -> Result<HandleResult, StructuredError> {
         let cfg = serde_json::to_string(&*self.config.read()).unwrap_or_default();
-        self.reply(&event_raw, format!("full|cfg|{cfg}"), trace_id).await;
+        self.reply(&event_raw, format!("full|cfg|{cfg}"), trace_id)
+            .await;
         Ok(HandleResult { handled: true })
     }
 
@@ -332,12 +341,8 @@ impl E2eFullPlugin {
             return Ok(HandleResult::default());
         };
         let stat = host.get_stats().await;
-        self.reply(
-            &event_raw,
-            format!("full|stat|{stat:?}"),
-            trace_id,
-        )
-        .await;
+        self.reply(&event_raw, format!("full|stat|{stat:?}"), trace_id)
+            .await;
         Ok(HandleResult { handled: true })
     }
 
