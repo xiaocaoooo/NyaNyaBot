@@ -1,7 +1,7 @@
 # 生产环境 E2E 测试体系（tests/e2e_full/）
 
-> 状态：12 场景全绿（约 35s，串行）。本文是该体系的完整交接文档：
-> 场景矩阵、生产知识、测试体系自身抓出的缺陷全记录。
+> 状态：**25 场景全绿**（约 72s，串行；三轮覆盖：45 功能点 + 协议矩阵 + 边界）。
+> 本文是该体系的完整交接文档：场景矩阵、生产知识、缺陷全记录。
 > 新增场景/排查失败时**必读**。
 
 ## 一、定位与形态
@@ -40,6 +40,12 @@ recall/request | scenario_messages.rs | notice/request 穿透到 e2eprobe（flag
 **1404 拦截** | scenario_messages.rs | PicoOnebot 人格 + probe_call 调不支持 action → 响应含 1404 **且绝不达模拟器** |
 PG 落库 | scenario_persist.rs | 200 条 → 直查 COUNT + 内容抽查（不可达优雅跳过） |
 千条吞吐 | scenario_persist.rs | 1000 条连发：宿主存活 + dispatch 全收（数生产日志） |
+Milky 全链 | scenario_protocols.rs | FakeIM Milky 形态 → translate_event →私/群翻译 |
+Satori 全链 | scenario_protocols.rs | /v1/events WS 握手 → 翻译 → 未知事件 meta_event.unknown 兜底链 |
+长消息边界 | scenario_edge.rs | 100 段混合数组（~10KB）不崩 + 命令路由 |
+冷启动 | scenario_edge.rs | 端口半就绪即连即发（identified 修复激进验证） |
+real_seq 去重 | scenario_edge.rs | 同 seq 双发只处理一次 |
+stats 递增 | scenario_edge.rs | recv_count 数值递增解析断言 |
 
 ## 三、e2eprobe 插件（crates/nyanyabot-plugin-e2eprobe/）
 
@@ -68,6 +74,34 @@ PG 落库 | scenario_persist.rs | 200 条 → 直查 COUNT + 内容抽查（不�
 7. **tracing 彩色输出把字段与值用 ANSI 码夹开**：纯文本
    `contains("group_id=9528")` 永不成立，先 `strip_ansi`；但 `grep -ac`
    二进制安全不受影响（persist 期抓出——排查时别被它骗）。
+8. **自依赖被 Forbidden**：插件 call_dependency 自己是非法的
+   （宿主按 descriptor.dependencies 白名单校验）（全覆盖期抓出）。
+9. **OverrideRule 是 `{pattern, replacement}` 正则对**：非 action/value
+   结构（写错 init 直接 fail）（D 组抓出）。
+10. **message_sent 的 full key 无 message_type 后缀**；**notice 的
+    full key 只两段**（sub_type 不参与）（C 组抓出）。
+11. **Satori action 翻译用 `content` 字段**（非 OneBot 的 `message`）
+    ——断言时需区分（G3 抓出）。
+12. **message_prefix 的 `^/` 匹配的是 content 拼接后整个字符串**：
+    命令必须在首段（H1 长消息抓出——100 段中末段带命令永远不触发）。
+13. **axum WS 的 send/recv 是原生方法**：不需要 futures_util 的
+    SinkExt/StreamExt（G 组 clippy 抓出）。
+14. **eventually 的 `.last()` 单条陷阱**：如果事件回调返回 Option，
+    .last() 在只有一条时返回旧数据——需等计数到 N 再取第 N 条
+    （J2 stats 抓出）。
+
+### 三之三：FakeIM 的三种协议形态
+
+FakeIM 支持三种协议形态（`fake_im.rs` 底部）：
+
+| 形态 | 启动 | API 面 | 事件面 |
+|---|---|---|---|
+OneBot（默认） | rev_ws_pump / serve_forward_ws | WS 同通道 | WS 同通道 |
+Milky | serve_milky | HTTP POST `/<method>`（同端口） | WS `/event`（同端口） |
+Satori | serve_satori | HTTP POST `/{*path}`（通配） | WS `/v1/events`（含 IDENTIFY/READY/PING/PONG 握手） |
+
+Milky 事件构造器：`milky_ev::group_message` / `private_message`（`event_type: message_receive` + `message_scene: group/friend`）。
+Satori 事件构造器：`satori_ev::group_message` / `unknown_type`（`type: message-created` / 任意未知字符串）。
 
 ## 五、测试体系抓出的宿主/Connect 缺陷（已修复）
 
