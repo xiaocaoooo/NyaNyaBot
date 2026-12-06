@@ -562,6 +562,31 @@ pub async fn rev_ws_pump(url: &str, handle: ImHandle) -> anyhow::Result<RevWsLin
 }
 
 impl RevWsLink {
+    /// 等宿主完成 bot identified（宿主发出 get_login_info 并收到应答）。
+    ///
+    /// 生产级竞态防护：宿主的出站 call 按 self_id 查连接表，而注册发生在
+    /// identified 之后；识别未完时发起 call 会被静默丢弃（e2e 在 ubuntu
+    /// 2 核上抓出：command matched 后 38ms 才 identified，echo 的
+    /// send_group_msg 全丢）。生产中 IM 慢识别 + 用户立即发消息同样会踩。
+    pub async fn wait_identified(&self) -> anyhow::Result<()> {
+        let h = self.handle.clone();
+        crate::eventually(
+            "宿主 bot identified（get_login_info 已应答）",
+            Duration::from_secs(20),
+            Duration::from_millis(200),
+            move || {
+                h.record_snapshot()
+                    .calls
+                    .iter()
+                    .any(|c| c.action == "get_login_info")
+                    .then_some(())
+            },
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
     pub async fn push(&self, event: Value) -> anyhow::Result<()> {
         self.push_tx.send(event).map_err(|e| anyhow::anyhow!("{e}"))
     }

@@ -93,6 +93,7 @@ async fn reconnect_body(url: &str, host_diag: Option<&crate::ManagedProc>) -> an
             .context("第一次连接")?
             .0;
         let handle = scenario_reversews_pump(im, 10001).await?;
+        wait_identified(&handle).await?;
         handle
             .push_event_to_host(ev::group_message(10001, 20001, 30001, "/echo before drop"))
             .await
@@ -136,6 +137,7 @@ async fn reconnect_body(url: &str, host_diag: Option<&crate::ManagedProc>) -> an
             .context("重连失败（宿主拒绝第二次连接？）")?
             .0;
         let handle = scenario_reversews_pump(im, 10001).await?;
+        wait_identified(&handle).await?;
         handle
             .push_event_to_host(ev::group_message(10001, 20001, 30002, "/echo after drop"))
             .await
@@ -198,6 +200,8 @@ async fn dual_bots_body(url: &str) -> anyhow::Result<()> {
         .context("bot B 连接")?
         .0;
     let b = scenario_reversews_pump(im2, 10002).await?;
+    wait_identified(&a).await?;
+    wait_identified(&b).await?;
 
     // 各自往不同的群发消息
     a.push_event_to_host(ev::group_message(10001, 30001, 40001, "/echo from A"))
@@ -423,6 +427,26 @@ impl HostLink {
     fn record_snapshot(&self) -> crate::fake_im::ImRecord {
         self.handle.record_snapshot()
     }
+}
+
+/// 等宿主 identified（get_login_info 已被模拟器应答）——防出站 call 竞态。
+async fn wait_identified(link: &HostLink) -> anyhow::Result<()> {
+    let h = link.handle.clone();
+    crate::eventually(
+        "宿主 identified",
+        Duration::from_secs(20),
+        Duration::from_millis(200),
+        move || {
+            h.record_snapshot()
+                .calls
+                .iter()
+                .any(|c| c.action == "get_login_info")
+                .then_some(())
+        },
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 async fn wait_echo_text(handle: &HostLink, group_id: i64, want_prefix: &str) -> anyhow::Result<()> {

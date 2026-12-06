@@ -80,6 +80,9 @@ async fn setup(tag: &str, persona: Option<&str>) -> anyhow::Result<Setup> {
     }
     let url = format!("ws://127.0.0.1:{ws_port}/onebot/v11/ws?access_token=e2e-rev-token");
     let link = crate::fake_im::rev_ws_pump(&url, handle.clone()).await?;
+    // 等 identified：不然事件虽然能进（入站不查表），但 echo 的回显 call
+    // 会因连接表未注册 self_id 被静默丢弃（ubuntu 实测竞态）。
+    link.wait_identified().await?;
 
     Ok(Setup { handle, link, host })
 }

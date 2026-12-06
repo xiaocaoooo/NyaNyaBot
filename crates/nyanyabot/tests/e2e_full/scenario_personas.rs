@@ -83,6 +83,10 @@ async fn run_one(p: &Persona) -> anyhow::Result<()> {
     let url = format!("ws://127.0.0.1:{ws_port}/onebot/v11/ws?access_token=e2e-rev-token");
     let link = crate::fake_im::rev_ws_pump(&url, handle.clone()).await?;
 
+    // 等宿主完成 identified 再推消息——否则出站 call 因连接表未注册被
+    // 静默丢弃（见 fake_im::RevWsLink::wait_identified 的竞态说明）。
+    link.wait_identified().await?;
+
     // 1) 全链：echo 回显照常（人格不影响基本消息链）。
     //    注意探测是惰性的——首个 call（send_group_msg）才触发 get_version_info，
     //    所以探测断言必须在回显之后。
