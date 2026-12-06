@@ -25,6 +25,7 @@
 mod fake_im;
 mod host;
 mod scenario_connect;
+mod scenario_edge;
 mod scenario_events;
 mod scenario_lifecycle;
 mod scenario_messages;
@@ -32,6 +33,7 @@ mod scenario_persist;
 mod scenario_personas;
 mod scenario_platform_ops;
 mod scenario_plugin_ecosystem;
+mod scenario_protocols;
 mod scenario_reversews;
 mod scenario_transports;
 mod scenario_webui_api;
@@ -533,5 +535,53 @@ async fn scenario_ops_resilience() {
     if let Err(e) = serial(scenario_platform_ops::ops_resilience()).await {
         eprintln!("\n[scenario_ops_resilience] 失败：{e:#}");
         panic!("运维韧性场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_milky_full_chain() {
+    if let Err(e) = serial(scenario_protocols::milky_full_chain()).await {
+        eprintln!("\n[scenario_milky_full_chain] 失败：{e:#}");
+        panic!("Milky 协议全链场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_satori_full_chain() {
+    if let Err(e) = serial(scenario_protocols::satori_full_chain()).await {
+        eprintln!("\n[scenario_satori_full_chain] 失败：{e:#}");
+        panic!("Satori 协议全链场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_long_message() {
+    if let Err(e) = serial(scenario_edge::long_message()).await {
+        eprintln!("\n[scenario_long_message] 失败：{e:#}");
+        panic!("长消息边界场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_cold_start() {
+    if let Err(e) = serial(scenario_edge::cold_start_message()).await {
+        eprintln!("\n[scenario_cold_start] 失败：{e:#}");
+        panic!("冷启动竞态场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_dedup() {
+    if let Err(e) = serial(scenario_edge::dedup_same_seq()).await {
+        eprintln!("\n[scenario_dedup] 失败：{e:#}");
+        panic!("去重场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_stats_increment() {
+    if let Err(e) = serial(scenario_edge::stats_increment()).await {
+        eprintln!("\n[scenario_stats_increment] 失败：{e:#}");
+        panic!("stats 递增场景失败：{e:#}");
     }
 }

@@ -595,3 +595,328 @@ impl RevWsLink {
         let _ = self.close_tx.send(());
     }
 }
+
+// ===========================================================================
+// Milky 形态：单端口双面（POST /<method> API + GET /event WS 事件流）
+// ===========================================================================
+
+/// Milky 模拟器。endpoint 指向本端口：宿主 POST 动作到 /<method>，
+/// 同时以 WS client 连入 /event 接收事件（milky 真实部署同端口同布局）。
+pub struct MilkyFake {
+    pub port: u16,
+    pub handle: ImHandle,
+    clients: Arc<std::sync::atomic::AtomicUsize>,
+    event_tx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Value>>>>,
+}
+
+pub async fn serve_milky(self_id: i64) -> anyhow::Result<Arc<MilkyFake>> {
+    let handle = ImHandle::for_reverse(self_id);
+    let port = crate::alloc_port();
+    let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let event_tx = Arc::new(Mutex::new(Some(ev_tx)));
+    // receiver 放在 Mutex 里，/event upgrade 时 take（宿主只有一个连接）
+    let ev_rx_holder = Arc::new(tokio::sync::Mutex::new(Some(ev_rx)));
+
+    let ws_clients = clients.clone();
+    let rx_holder = ev_rx_holder.clone();
+
+    let event_router = axum::Router::new().route(
+        "/event",
+        axum::routing::get(move |ws: axum::extract::ws::WebSocketUpgrade| async move {
+            let clients_in = ws_clients.clone();
+            let rx_holder_in = rx_holder.clone();
+            ws.on_upgrade(move |mut socket| async move {
+                use futures_util::{SinkExt, StreamExt};
+                // 取 receiver（如已被占则本连接无事件可收——宿主单连接语义成立）
+                // take：宿主单连接语义——第二个连接拿不到 receiver 只能空等
+                let mut rx = match rx_holder_in.lock().await.take() {
+                    Some(r) => r,
+                    None => return,
+                };
+                clients_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                loop {
+                    // 读侧维持（Milky 单向流但 ws 需要双向保活：宿主侧可能发 ping）
+                    let Some(next_ev) = rx.recv().await else {
+                        break;
+                    };
+                    let frame = axum::extract::ws::Message::Text(next_ev.to_string().into());
+                    if socket.send(frame).await.is_err() {
+                        break;
+                    }
+                    // 宿主可能发 ping：tungstenite 会自动回 pong，这里清收
+                    while let Ok(Some(_)) =
+                        tokio::time::timeout(std::time::Duration::from_millis(1), socket.next())
+                            .await
+                    {
+                        // drain
+                    }
+                }
+                clients_in.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        }),
+    );
+
+    let api_handle = handle.clone();
+    let api_router = axum::Router::new()
+        .route(
+            "/{*method}",
+            axum::routing::post(
+                move |axum::extract::State(h): axum::extract::State<ImHandle>,
+                      axum::extract::Path(method): axum::extract::Path<String>,
+                      body: axum::body::Bytes| async move {
+                    let params: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                    let msg = json!({"action": method, "params": params});
+                    let reply = persona_dispatch(msg, &h);
+                    axum::response::Json(reply)
+                },
+            ),
+        )
+        .with_state(api_handle);
+
+    let router = event_router.merge(api_router);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    Ok(Arc::new(MilkyFake {
+        port,
+        handle,
+        clients,
+        event_tx,
+    }))
+}
+
+impl MilkyFake {
+    pub fn has_client(&self) -> bool {
+        self.clients.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    pub fn push_milky(&self, event: Value) -> anyhow::Result<()> {
+        let tx = self.event_tx.lock().unwrap().clone();
+        let Some(tx) = tx else {
+            anyhow::bail!("Milky /event 无客户端");
+        };
+        tx.send(event).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+}
+
+/// Milky 原生事件（测试用）。
+pub mod milky_ev {
+    use serde_json::{Value, json};
+
+    pub fn group_message(self_id: i64, group_id: i64, user_id: i64, text: &str) -> Value {
+        json!({
+            "event_type": "message_receive",
+            "time": 1700000000,
+            "self_id": self_id,
+            "data": {
+                "message_scene": "group",
+                "peer_id": group_id,
+                "sender_id": user_id,
+                "message_seq": 45001,
+                "time": 1700000000,
+                "segments": [{"type": "text", "data": {"text": text}}],
+                "group_member": {
+                    "user_id": user_id,
+                    "nickname": format!("MilkyUser{user_id}"),
+                    "card": "",
+                    "role": "member"
+                }
+            }
+        })
+    }
+
+    pub fn private_message(self_id: i64, user_id: i64, text: &str) -> Value {
+        json!({
+            "event_type": "message_receive",
+            "time": 1700000000,
+            "self_id": self_id,
+            "data": {
+                "message_scene": "friend",
+                "peer_id": user_id,
+                "sender_id": user_id,
+                "message_seq": 45002,
+                "time": 1700000000,
+                "segments": [{"type": "text", "data": {"text": text}}]
+            }
+        })
+    }
+}
+
+// ===========================================================================
+// Satori 形态：/v1/events WS（宿主作为 client 连入 + IDENTIFY 握手）
+// 帧格式 {"op": N, "body": {...}}；op: 0=EVENT 1=PING 2=PONG 3=IDENTIFY 4=READY
+// ===========================================================================
+
+pub struct SatoriFake {
+    pub port: u16,
+    pub handle: ImHandle,
+    clients: Arc<std::sync::atomic::AtomicUsize>,
+    event_tx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Value>>>>,
+}
+
+pub async fn serve_satori(self_id: i64) -> anyhow::Result<Arc<SatoriFake>> {
+    let handle = ImHandle::for_reverse(self_id);
+    let port = crate::alloc_port();
+    let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let event_tx = Arc::new(Mutex::new(Some(ev_tx)));
+    let ev_rx_holder = Arc::new(tokio::sync::Mutex::new(Some(ev_rx)));
+
+    let ws_clients = clients.clone();
+    let rx_holder = ev_rx_holder.clone();
+
+    let router = axum::Router::new().route(
+        "/v1/events",
+        axum::routing::get(move |ws: axum::extract::ws::WebSocketUpgrade| async move {
+            let clients_in = ws_clients.clone();
+            let rx_holder_in = rx_holder.clone();
+            ws.on_upgrade(move |mut socket| async move {
+                use futures_util::{SinkExt, StreamExt};
+                let mut rx = match rx_holder_in.lock().await.take() {
+                    Some(r) => r,
+                    None => return,
+                };
+                clients_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // 读宿主发来 IDENTIFY / PING 帧，回 READY / PONG
+                loop {
+                    tokio::select! {
+                        frame = socket.next() => {
+                            let Some(Ok(axum::extract::ws::Message::Text(txt))) = frame else { break };
+                            let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
+                            let op = v.get("op").and_then(Value::as_i64).unwrap_or(-1);
+                            let body = v.get("body").cloned().unwrap_or(Value::Null);
+                            match op {
+                                3 => {
+                                    // IDENTIFY → READY（空 logins：模拟端无账号概念）
+                                    let ready = json!({"op": 4, "body": {"logins": []}});
+                                    if socket
+                                        .send(axum::extract::ws::Message::Text(
+                                            ready.to_string().into(),
+                                        ))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                1 => {
+                                    // PING → PONG
+                                    let pong = json!({"op": 2, "body": body});
+                                    if socket
+                                        .send(axum::extract::ws::Message::Text(
+                                            pong.to_string().into(),
+                                        ))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        ev = rx.recv() => {
+                            // 事件帧（调用方构造完整 Satori 事件对象）
+                            let Some(ev) = ev else { break };
+                            let frame = json!({"op": 0, "body": ev});
+                            if socket
+                                .send(axum::extract::ws::Message::Text(
+                                    frame.to_string().into(),
+                                ))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                clients_in.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        }),
+    )
+    // Satori API 面：宿主把 OneBot action 翻译成 /v1/<method> POST
+    // （message.create 等）。记录进 handle 并回 ok——e2efull 等插件的
+    // 回显 call 的落点即此。
+    .route(
+        "/{*full_path}",
+        axum::routing::post(
+            move |axum::extract::State(h): axum::extract::State<ImHandle>,
+             axum::extract::Path(method): axum::extract::Path<String>,
+             body: axum::body::Bytes| async move {
+                let params: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                let msg = json!({"action": method, "params": params});
+                let reply = persona_dispatch(msg, &h);
+                axum::response::Json(reply)
+            },
+        ),
+    )
+    .with_state(handle.clone());
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    Ok(Arc::new(SatoriFake {
+        port,
+        handle,
+        clients,
+        event_tx,
+    }))
+}
+
+impl SatoriFake {
+    pub fn has_client(&self) -> bool {
+        self.clients.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// 推一条 Satori 事件（body 直接是 satori event 对象）。
+    pub fn push_satori(&self, event: Value) -> anyhow::Result<()> {
+        let tx = self.event_tx.lock().unwrap().clone();
+        let Some(tx) = tx else {
+            anyhow::bail!("Satori /v1/events 无客户端");
+        };
+        tx.send(event).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+}
+
+/// Satori 原生事件构造器。type 用线上值（message-created 等别名
+/// 见 satori_translate 的 classify 表——本构造器只造最常用的）。
+pub mod satori_ev {
+    use serde_json::{Value, json};
+
+    /// Satori 群频道的 message-created（text 仅 content）。
+    pub fn group_message(self_id: i64, channel_id: &str, user_id: &str, text: &str) -> Value {
+        json!({
+            "id": format!("evt-{self_id}-1"),
+            "type": "message-created",
+            "self_id": user_id.to_string(),
+            "platform": "qq",
+            "user": {"id": user_id, "name": format!("SatoriUser{user_id}"), "is_bot": false},
+            "channel": {"id": channel_id, "type": 0, "name": "e2e-g"},
+            "guild": {"id": "g-1", "name": "e2e-guild"},
+            "member": {"user": {"id": user_id}, "nick": "", "roles": []},
+            "content": text,
+            "message": {
+                "id": "m-1",
+                "content": text,
+                "channel": {"id": channel_id, "type": 0},
+            },
+            "sn": 91001
+        })
+    }
+
+    /// 未知类型（验证 meta_event 兜底不丢弃）。
+    pub fn unknown_type(self_id: i64) -> Value {
+        json!({
+            "id": format!("evt-{self_id}-2"),
+            "type": "totally-unknown-event",
+            "self_id": "10001",
+            "platform": "qq",
+            "sn": 91002
+        })
+    }
+}

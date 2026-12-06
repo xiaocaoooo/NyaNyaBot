@@ -144,6 +144,13 @@ fn plugin_descriptor() -> Descriptor {
                 event: "meta_event.lifecycle".into(),
                 handler: "EvLifecycle".into(),
             },
+            EventListener {
+                name: "full_metaev_unknown".into(),
+                id: "evf.metaev.unknown".into(),
+                description: "Satori 未知事件兜底（exact: meta_event.unknown）".into(),
+                event: "meta_event.unknown".into(),
+                handler: "EvMetaUnknown".into(),
+            },
         ],
         crons: vec![CronListener {
             name: "full_cron".into(),
@@ -226,6 +233,7 @@ impl Plugin for E2eFullPlugin {
             "evf.msg_sent.group" => self.h_ev(event_raw, "msgsent", trace_id).await,
             "evf.poke" => self.h_ev(event_raw, "poke", trace_id).await,
             "evf.metalifecycle" => self.h_ev(event_raw, "lifecycle", trace_id).await,
+            "evf.metaev.unknown" => self.h_ev(event_raw, "metaev-unknown", trace_id).await,
             "cron.full.tick" => self.h_cron(trace_id).await,
             _ => Ok(HandleResult::default()),
         }
