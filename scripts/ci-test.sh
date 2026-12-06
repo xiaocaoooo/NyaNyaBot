@@ -94,7 +94,7 @@ log "宿主全部通过：$PASSED 个测试（含集成 e2e）"
 # 真实进程全链路：宿主 + Connect + 插件二进制 + FakeIM 模拟器。
 # 串行锁内部保证（约 35-60s）；PG 落库场景读 $NYANYABOT_TEST_DATABASE_URI，
 # 不可达时优雅跳过（CI 有 Postgres service 时真跑）。
-log "── [3.5/4] 生产环境黑盒 E2E（e2e_full：12 场景）"
+log "── [3.5/4] 生产环境黑盒 E2E（e2e_full：19 场景）"
 # 预热构建全部场景二进制——**关键**：场景内 ensure_bin/ensure_external_bin
 # 的冷编译会同步阻塞异步 runtime（cargo build 数十秒），且逐场景重复编译
 # 直接吃光等待预算（ubuntu 实测 4 场景 45s 超时）。这里一次构建完，
@@ -103,7 +103,7 @@ if [[ -n "$CONNECT_DIR" ]]; then
     "$CARGO" build --manifest-path "$CONNECT_DIR/Cargo.toml" --bin nyanyabot-connect 2>&1 | tail -2 || true
 fi
 cd "$HOST_DIR"
-"$CARGO" build -p nyanyabot -p nyanyabot-plugin-echo     -p nyanyabot-plugin-configdump -p nyanyabot-plugin-e2eprobe 2>&1 | tail -2 || true
+"$CARGO" build -p nyanyabot -p nyanyabot-plugin-echo     -p nyanyabot-plugin-configdump -p nyanyabot-plugin-e2eprobe -p nyanyabot-plugin-e2efull 2>&1 | tail -2 || true
 set +e
 # --test-threads=1：libtest 并发会同时拉 12 份宿主+插件进程（即使场景体
 # 有 E2E_SERIAL 串行锁，进程启动本身也并发），2 核 runner 直接资源耗尽。
