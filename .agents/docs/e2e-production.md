@@ -56,6 +56,17 @@ stats 递增 | scenario_edge.rs | recv_count 数值递增解析断言 |
   （无命令入口）摘要回发探针群 **90001**
 - **仅测试环境可用**（依赖全量 call 权限）
 
+## 三之二、e2efull 插件（crates/nyanyabot-plugin-e2efull/）——全功能探针
+
+为功能全覆盖需求（45 功能点）打造，与 e2eprobe 互补：
+- **命令面**：full_priv（私聊）/ full_dep（call_dependency 跨插件）/
+  full_cfg（配置回显）/ full_die（崩溃注入）/ full_stat（get_stats）
+- **事件面（exact 选择器 × 5）**：`evf.msg.group` / `evf.msg.private` /
+  `evf.metalifecycle` / `notice.notify` / `message_sent`——
+  每个订阅是 selector 语义的活文档
+- **cron**（每分钟）/ **exports**（double 倍乘，供 call_dependency 断言）/
+  **configure 热更回发**（fullreconf|… 到探针群 90001）
+
 ## 四、测试抓出的生产知识（写进了代码注释，此处索引）
 
 1. **`plugin_controls.<pid>.enabled: true` 是命令分发的前提**——`plugins`

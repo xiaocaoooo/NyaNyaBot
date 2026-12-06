@@ -94,7 +94,7 @@ log "宿主全部通过：$PASSED 个测试（含集成 e2e）"
 # 真实进程全链路：宿主 + Connect + 插件二进制 + FakeIM 模拟器。
 # 串行锁内部保证（约 35-60s）；PG 落库场景读 $NYANYABOT_TEST_DATABASE_URI，
 # 不可达时优雅跳过（CI 有 Postgres service 时真跑）。
-log "── [3.5/4] 生产环境黑盒 E2E（e2e_full：19 场景）"
+log "── [3.5/4] 生产环境黑盒 E2E（e2e_full：25 场景）"
 # 预热构建全部场景二进制——**关键**：场景内 ensure_bin/ensure_external_bin
 # 的冷编译会同步阻塞异步 runtime（cargo build 数十秒），且逐场景重复编译
 # 直接吃光等待预算（ubuntu 实测 4 场景 45s 超时）。这里一次构建完，
