@@ -29,6 +29,7 @@ mod scenario_lifecycle;
 mod scenario_messages;
 mod scenario_plugin_ecosystem;
 mod scenario_webui_api;
+mod scenario_events;
 mod scenario_persist;
 mod scenario_personas;
 mod scenario_reversews;
@@ -499,5 +500,13 @@ async fn scenario_webui_api() {
     if let Err(e) = serial(scenario_webui_api::run()).await {
         eprintln!("\n[scenario_webui_api] 失败：{e:#}");
         panic!("WebUI API 场景组失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_events_dispatch() {
+    if let Err(e) = serial(scenario_events::run()).await {
+        eprintln!("\n[scenario_events_dispatch] 失败：{e:#}");
+        panic!("事件分发场景组失败：{e:#}");
     }
 }

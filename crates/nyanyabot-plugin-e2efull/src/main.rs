@@ -124,14 +124,16 @@ fn plugin_descriptor() -> Descriptor {
                 name: "full_msg_sent".into(),
                 id: "evf.msg_sent.group".into(),
                 description: "自身发送（exact: message_sent.group，无命令语义）".into(),
-                event: "message_sent.group".into(),
+                // Go 语义：message_sent 无 message_type 后缀（full key 就是 message_sent）
+                event: "message_sent".into(),
                 handler: "EvMsgSent".into(),
             },
             EventListener {
                 name: "full_poke".into(),
                 id: "evf.poke".into(),
                 description: "戳一戳（三段 key 最深层）".into(),
-                event: "notice.notify.poke".into(),
+                // full key 只两段（sub_type 不参与）：notice.notify
+                event: "notice.notify".into(),
                 handler: "EvPoke".into(),
             },
             EventListener {
