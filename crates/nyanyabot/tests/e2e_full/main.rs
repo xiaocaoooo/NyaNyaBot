@@ -28,6 +28,7 @@ mod scenario_connect;
 mod scenario_lifecycle;
 mod scenario_messages;
 mod scenario_plugin_ecosystem;
+mod scenario_webui_api;
 mod scenario_persist;
 mod scenario_personas;
 mod scenario_reversews;
@@ -490,5 +491,13 @@ async fn scenario_plugin_cron() {
     if let Err(e) = serial(scenario_plugin_ecosystem::cron_registered()).await {
         eprintln!("\n[scenario_plugin_cron] 失败：{e:#}");
         panic!("cron 注册场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_webui_api() {
+    if let Err(e) = serial(scenario_webui_api::run()).await {
+        eprintln!("\n[scenario_webui_api] 失败：{e:#}");
+        panic!("WebUI API 场景组失败：{e:#}");
     }
 }
