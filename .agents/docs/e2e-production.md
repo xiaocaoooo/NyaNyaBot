@@ -1,6 +1,6 @@
 # 生产环境 E2E 测试体系（tests/e2e_full/）
 
-> 状态：12 场景全绿（约 35s，串行）。本文是该体系的完整交接文档：
+> 状态：**19 场景全绿**（约 60s，串行；45 功能点 100% 覆盖）。本文是完整交接文档：
 > 场景矩阵、生产知识、测试体系自身抓出的缺陷全记录。
 > 新增场景/排查失败时**必读**。
 
@@ -40,6 +40,16 @@ recall/request | scenario_messages.rs | notice/request 穿透到 e2eprobe（flag
 **1404 拦截** | scenario_messages.rs | PicoOnebot 人格 + probe_call 调不支持 action → 响应含 1404 **且绝不达模拟器** |
 PG 落库 | scenario_persist.rs | 200 条 → 直查 COUNT + 内容抽查（不可达优雅跳过） |
 千条吞吐 | scenario_persist.rs | 1000 条连发：宿主存活 + dispatch 全收（数生产日志） |
+私聊命令 | scenario_plugin_ecosystem.rs | /full_priv → send_private_msg + user_id 语义 |
+插件崩溃恢复 | scenario_plugin_ecosystem.rs | full_die panic → 宿主活 → ensure_awake 拉活再应答 |
+命令前缀覆盖 | scenario_plugin_ecosystem.rs | command_prefix 换 ! 前缀：/ 失效 + ! 生效双向 |
+WebUI 鉴权链 | scenario_webui_api.rs | 401→cookie→status→logout 失效，9 端点全覆盖 |
+message_sent | scenario_events.rs | 到达事件监听 + **不**触发命令（Go 双语义） |
+戳一戳 | scenario_events.rs | notice.notify（full key 只两段的知识源） |
+黑名单/白名单 | scenario_platform_ops.rs | 黑用户拒 + 白组放行 + 非白组反断言 |
+E3 overrides 正则 | scenario_platform_ops.rs | {pattern,replacement} 改写 echo [up] $1 |
+双bot人格 | scenario_platform_ops.rs | NapCat+Lagrange 同宿主各自回显+串扰反断言 |
+重启持久化 | scenario_platform_ops.rs | 改配置→重启→新前缀 v2 生效 |
 
 ## 三、e2eprobe 插件（crates/nyanyabot-plugin-e2eprobe/）
 
@@ -49,6 +59,17 @@ PG 落库 | scenario_persist.rs | 200 条 → 直查 COUNT + 内容抽查（不�
 - 事件监听 `evt.probe.notice`/`evt.probe.request`：notice/request 类
   （无命令入口）摘要回发探针群 **90001**
 - **仅测试环境可用**（依赖全量 call 权限）
+
+## 三之二、e2efull 插件（crates/nyanyabot-plugin-e2efull/）——全功能探针
+
+为功能全覆盖需求（45 功能点）打造，与 e2eprobe 互补：
+- **命令面**：full_priv（私聊）/ full_dep（call_dependency 跨插件）/
+  full_cfg（配置回显）/ full_die（崩溃注入）/ full_stat（get_stats）
+- **事件面（exact 选择器 × 5）**：`evf.msg.group` / `evf.msg.private` /
+  `evf.metalifecycle` / `notice.notify` / `message_sent`——
+  每个订阅是 selector 语义的活文档
+- **cron**（每分钟）/ **exports**（double 倍乘，供 call_dependency 断言）/
+  **configure 热更回发**（fullreconf|… 到探针群 90001）
 
 ## 四、测试抓出的生产知识（写进了代码注释，此处索引）
 
@@ -68,6 +89,13 @@ PG 落库 | scenario_persist.rs | 200 条 → 直查 COUNT + 内容抽查（不�
 7. **tracing 彩色输出把字段与值用 ANSI 码夹开**：纯文本
    `contains("group_id=9528")` 永不成立，先 `strip_ansi`；但 `grep -ac`
    二进制安全不受影响（persist 期抓出——排查时别被它骗）。
+8. **自依赖被 Forbidden**：插件 call_dependency 自己是非法的
+   （宿主按 descriptor.dependencies 白名单校验——全覆盖期抓出）。
+9. **OverrideRule 是 `{pattern, replacement}` 正则对**：非 action/value
+   结构——写错了宿主 init 直接 fail（manifest 解析层就拦下）。
+10. **message_sent 的 full key 无 message_type 后缀**（就是
+    `message_sent`）；**notice 的 full key 只两段**：notice_type 参与、
+    sub_type 不参与（`notice.notify` 而非 `notice.notify.poke`）。
 
 ## 五、测试体系抓出的宿主/Connect 缺陷（已修复）
 
