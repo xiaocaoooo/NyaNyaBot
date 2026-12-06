@@ -122,18 +122,30 @@ async fn run_one(p: &Persona) -> anyhow::Result<()> {
     )
     .await
     .map_err(|e| {
-        host.proc.dump_tail(60);
-        eprintln!(
-            "[personas] {} 模拟器已录 action：{:?}",
+        // 诊断塞进错误消息：libtest 打印 panic 文本而吞掉 eprintln（CI 实测）。
+        let tail = std::fs::read_to_string(&host.proc.stdout_path)
+            .map(|s| {
+                let v: Vec<&str> = s.lines().collect();
+                v.into_iter()
+                    .rev()
+                    .take(25)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        anyhow::anyhow!(
+            "[{}] 回显未到达：{e}\n== 宿主日志尾部 ==\n{tail}\n== 模拟器已录 action ==\n{:?}",
             p.app_name,
             handle
                 .record_snapshot()
                 .calls
                 .iter()
-                .map(|c| c.action.clone())
+                .map(|c| (c.action.clone(), c.params.get("group_id").cloned()))
                 .collect::<Vec<_>>()
-        );
-        anyhow::anyhow!("[{}] 回显未到达：{e}", p.app_name)
+        )
     })?;
 
     // 2) 探测断言：回显触发的 call 已让宿主完成 get_version_info（人格应答）

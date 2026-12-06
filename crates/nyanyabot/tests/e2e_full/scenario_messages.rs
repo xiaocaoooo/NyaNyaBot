@@ -159,17 +159,29 @@ async fn cq_mixed() -> anyhow::Result<()> {
     if let Err(e) =
         wait_send_containing(&s.handle, Some(20001), "e2e: cq array ok", "数组段消息回显").await
     {
-        s.host.dump_tail(60);
-        eprintln!(
-            "[messages] CQ 段模拟器已录：{:?}",
+        // 诊断塞进错误消息：libtest 打印 panic 文本而吞掉 eprintln（CI 实测）。
+        let tail = std::fs::read_to_string(&s.host.stdout_path)
+            .map(|s| {
+                let v: Vec<&str> = s.lines().collect();
+                v.into_iter()
+                    .rev()
+                    .take(25)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        anyhow::bail!(
+            "CQ 段回显失败：{e}\n== 宿主日志尾部 ==\n{tail}\n== 模拟器已录 ==\n{:?}",
             s.handle
                 .record_snapshot()
                 .calls
                 .iter()
-                .map(|c| c.action.clone())
+                .map(|c| (c.action.clone(), c.params.get("group_id").cloned()))
                 .collect::<Vec<_>>()
         );
-        return Err(e);
     }
 
     s.teardown().await;

@@ -98,19 +98,30 @@ async fn reconnect_body(url: &str, host_diag: Option<&crate::ManagedProc>) -> an
             .await
             .context("断线前发消息")?;
         if let Err(e) = wait_echo_text(&handle, 20001, "e2e: before drop").await {
-            if let Some(h) = host_diag {
-                h.dump_tail(60);
-            }
-            eprintln!(
-                "[reconnect] 第一段已录：{:?}",
+            // 诊断塞进错误消息：libtest 打印 panic 文本而吞掉 eprintln（CI 实测）。
+            let tail = host_diag
+                .and_then(|h| std::fs::read_to_string(&h.stdout_path).ok())
+                .map(|s| {
+                    let v: Vec<&str> = s.lines().collect();
+                    v.into_iter()
+                        .rev()
+                        .take(25)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            anyhow::bail!(
+                "第一段回显失败：{e}\n== 宿主日志尾部 ==\n{tail}\n== 已录 ==\n{:?}",
                 handle
                     .record_snapshot()
                     .calls
                     .iter()
-                    .map(|c| c.action.clone())
+                    .map(|c| (c.action.clone(), c.params.get("group_id").cloned()))
                     .collect::<Vec<_>>()
             );
-            return Err(e);
         }
         handle.drop_connection().await; // 主动断
     }
@@ -130,19 +141,30 @@ async fn reconnect_body(url: &str, host_diag: Option<&crate::ManagedProc>) -> an
             .await
             .context("重连后发消息")?;
         if let Err(e) = wait_echo_text(&handle, 20001, "e2e: after drop").await {
-            if let Some(h) = host_diag {
-                h.dump_tail(60);
-            }
-            eprintln!(
-                "[reconnect] 第二段已录：{:?}",
+            // 诊断塞进错误消息：libtest 打印 panic 文本而吞掉 eprintln（CI 实测）。
+            let tail = host_diag
+                .and_then(|h| std::fs::read_to_string(&h.stdout_path).ok())
+                .map(|s| {
+                    let v: Vec<&str> = s.lines().collect();
+                    v.into_iter()
+                        .rev()
+                        .take(25)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            anyhow::bail!(
+                "第二段回显失败：{e}\n== 宿主日志尾部 ==\n{tail}\n== 已录 ==\n{:?}",
                 handle
                     .record_snapshot()
                     .calls
                     .iter()
-                    .map(|c| c.action.clone())
+                    .map(|c| (c.action.clone(), c.params.get("group_id").cloned()))
                     .collect::<Vec<_>>()
             );
-            return Err(e);
         }
         handle.drop_connection().await;
     }
