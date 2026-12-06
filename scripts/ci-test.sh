@@ -111,7 +111,7 @@ E2E_OUTPUT=$("$CARGO" test -p nyanyabot --test e2e_full -- --test-threads=1 2>&1
 E2E_STATUS=$?
 set -e
 echo "$E2E_OUTPUT" | grep -E "^test scenario|^test result: (ok|FAILED)" || true
-echo "$E2E_OUTPUT" | grep -E "panicked at" -A1 || true
+echo "$E2E_OUTPUT" | grep -E "panicked at" -A26 || true
 # 注意：脚本 set -euo pipefail —— grep 无匹配 rc=1 会经 pipefail 杀死整条
 # 管道再触发 set -e 静默退出。子 shell 分组 + || true 归零返回码。
 E2E_FAILED=$(echo "$E2E_OUTPUT" | { grep -E "^test result: FAILED" || true; } | awk -F'[ ;]' '{f+=$6} END{print f+0}')
