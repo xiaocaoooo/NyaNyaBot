@@ -627,7 +627,7 @@ pub async fn serve_milky(self_id: i64) -> anyhow::Result<Arc<MilkyFake>> {
             let clients_in = ws_clients.clone();
             let rx_holder_in = rx_holder.clone();
             ws.on_upgrade(move |mut socket| async move {
-                use futures_util::{SinkExt, StreamExt};
+                // axum WebSocket 自带 send/recv——不需要 futures_util trait
                 // 取 receiver（如已被占则本连接无事件可收——宿主单连接语义成立）
                 // take：宿主单连接语义——第二个连接拿不到 receiver 只能空等
                 let mut rx = match rx_holder_in.lock().await.take() {
@@ -774,7 +774,7 @@ pub async fn serve_satori(self_id: i64) -> anyhow::Result<Arc<SatoriFake>> {
             let clients_in = ws_clients.clone();
             let rx_holder_in = rx_holder.clone();
             ws.on_upgrade(move |mut socket| async move {
-                use futures_util::{SinkExt, StreamExt};
+                // axum WebSocket 自带 send/recv——不需要 futures_util trait
                 let mut rx = match rx_holder_in.lock().await.take() {
                     Some(r) => r,
                     None => return,
