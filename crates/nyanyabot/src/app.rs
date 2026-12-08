@@ -23,6 +23,40 @@ use crate::triggerlog;
 use crate::util::workspace_data_dir;
 use crate::web::WebServer;
 
+/// 构造并注册一个非 OneBot 协议适配器：解析配置 → 启用则建适配器并入注册表。
+///
+/// Milky / Satori / Connect 三个协议的接线形态完全一致，只有设置类型、适配器
+/// 构造与启用日志字段不同，故收敛到此。行为与原先三段 `match` 逐字等价
+/// （含 `enabled` 判定、无效配置的 `invalid {label} config; ignoring` 文案、
+/// 注册顺序；未启用与解析失败都返回 `None`）。
+fn register_protocol<S, T>(
+    raw: Option<Value>,
+    label: &'static str,
+    registry: &mut ProtocolRegistry,
+    is_enabled: impl FnOnce(&S) -> bool,
+    on_enabled: impl FnOnce(&S),
+    build: impl FnOnce(&S) -> Arc<T>,
+) -> Option<Arc<T>>
+where
+    S: serde::de::DeserializeOwned,
+    T: crate::protocol::ProtocolAdapter + 'static,
+{
+    let raw = raw?;
+    match serde_json::from_value::<S>(raw) {
+        Ok(s) if is_enabled(&s) => {
+            on_enabled(&s);
+            let adapter = build(&s);
+            registry.register(adapter.clone());
+            Some(adapter)
+        }
+        Ok(_) => None,
+        Err(err) => {
+            tracing::warn!(error = %err, "invalid {label} config; ignoring");
+            None
+        }
+    }
+}
+
 pub struct App {
     pub store: Arc<Store>,
     pub plugin_manager: Arc<Manager>,
@@ -101,61 +135,43 @@ impl App {
         // 非 OneBot 协议：这里只构造并注册适配器，不启动事件循环。
         // 事件循环要与 OneBot 共用同一个 EventSink，而 sink 得等 Dispatcher
         // 建好之后才能组装，见本函数末尾。
-        let milky_adapter = match cfg.protocols.milky.clone() {
-            Some(raw) => match serde_json::from_value::<MilkySettings>(raw) {
-                Ok(s) if s.enabled => {
-                    info!(endpoint = %s.endpoint, self_id = s.self_id, "milky protocol enabled");
-                    let adapter = Arc::new(MilkyAdapter::new(&s));
-                    registry.register(adapter.clone());
-                    Some(adapter)
-                }
-                Ok(_) => None,
-                Err(err) => {
-                    tracing::warn!(error = %err, "invalid milky config; ignoring");
-                    None
-                }
+        let milky_adapter = register_protocol(
+            cfg.protocols.milky.clone(),
+            "milky",
+            &mut registry,
+            |s: &MilkySettings| s.enabled,
+            |s| {
+                info!(endpoint = %s.endpoint, self_id = s.self_id, "milky protocol enabled");
             },
-            None => None,
-        };
+            |s| Arc::new(MilkyAdapter::new(s)),
+        );
 
-        let satori_adapter = match cfg.protocols.satori.clone() {
-            Some(raw) => match serde_json::from_value::<SatoriSettings>(raw) {
-                Ok(s) if s.enabled => {
-                    info!(endpoint = %s.endpoint, platform = %s.platform, "satori protocol enabled");
-                    let adapter = Arc::new(SatoriAdapter::new(&s));
-                    registry.register(adapter.clone());
-                    Some(adapter)
-                }
-                Ok(_) => None,
-                Err(err) => {
-                    tracing::warn!(error = %err, "invalid satori config; ignoring");
-                    None
-                }
+        let satori_adapter = register_protocol(
+            cfg.protocols.satori.clone(),
+            "satori",
+            &mut registry,
+            |s: &SatoriSettings| s.enabled,
+            |s| {
+                info!(endpoint = %s.endpoint, platform = %s.platform, "satori protocol enabled");
             },
-            None => None,
-        };
+            |s| Arc::new(SatoriAdapter::new(s)),
+        );
 
-        let connect_adapter = match cfg.protocols.connect.clone() {
-            Some(raw) => match serde_json::from_value::<ConnectSettings>(raw) {
-                Ok(s) if s.enabled => {
-                    info!(
-                        listen = %s.listen_addr,
-                        path = %s.path,
-                        peers = s.peers.len(),
-                        "connect protocol enabled"
-                    );
-                    let adapter = Arc::new(ConnectAdapter::new(&s));
-                    registry.register(adapter.clone());
-                    Some(adapter)
-                }
-                Ok(_) => None,
-                Err(err) => {
-                    tracing::warn!(error = %err, "invalid connect config; ignoring");
-                    None
-                }
+        let connect_adapter = register_protocol(
+            cfg.protocols.connect.clone(),
+            "connect",
+            &mut registry,
+            |s: &ConnectSettings| s.enabled,
+            |s| {
+                info!(
+                    listen = %s.listen_addr,
+                    path = %s.path,
+                    peers = s.peers.len(),
+                    "connect protocol enabled"
+                );
             },
-            None => None,
-        };
+            |s| Arc::new(ConnectAdapter::new(s)),
+        );
 
         if cfg.protocols.has_non_onebot() {
             info!(
