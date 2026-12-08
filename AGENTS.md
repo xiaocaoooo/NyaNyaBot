@@ -10,8 +10,12 @@
 - `crates/nyanyabot` host
 - `crates/nyanyabot-plugin-builtin-status`
 - `crates/nyanyabot-plugin-echo`
+- `crates/nyanyabot-plugin-configdump` — config-dump 探针（e2e 用）
+- `crates/nyanyabot-plugin-e2eprobe` — e2e 探针插件
+- `crates/nyanyabot-plugin-e2efull` — 全功能探针（25 场景黑盒测试用）
 - `crates/xtask` (`cargo xtask stage`)
 - protocol path dep: `../nyanyabot-proto`
+- connect path dep: `../../../NyaNyaBotConnect`（仓库外 sibling，Milky/Satori/Connect 协议翻译住在该 crate；CI 用 `sed -i` 重接线，本地目录名必须为 `amiahana-milky`）
 
 ## Plugin handshake
 1. Plugin listens on `127.0.0.1:0`

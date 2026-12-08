@@ -7,17 +7,22 @@
 ## 一、scripts/ci-test.sh
 
 **位置**：NyaNyaBot 仓库 `scripts/ci-test.sh`（可执行）。
-**定位**：本地 / CI 通用的完整测试入口，四层门槛依次执行，任一失败即退出（`set -euo pipefail`）。
+**定位**：本地 / CI 通用的完整测试入口，四层半门槛（含 3.5 层黑盒 E2E）依次执行，任一失败即退出（`set -euo pipefail`）。
 
 ```
 [1/4] cargo fmt --check                          格式门槛
 [2/4] cargo clippy --workspace --all-targets -- -D warnings   零告警门槛
-[3/4] 宿主 cargo test --workspace                282 个测试
-      单元 245 + 14 个集成测试二进制（tests/*.rs 各成一个 bin）：
+[3/4] 宿主 cargo test --workspace -- --skip scenario_    282 个测试
+      单元 + 13 个集成测试二进制（tests/*.rs 各成一个 bin，排除 e2e_full 的 25 场景）：
       connect_realnet_e2e / connect_ws_e2e / fake_onebot_e2e /
       onebot_transports_e2e / reverse_ws_e2e / plugin_grpc_subprocess（真子进程）/
       host_smoke / host_service_auth / web_rest_api / web_auth_redirect /
       web_plugins_api / config_access / postgres_logs（连不上自动 skip）
+[3.5/4] 生产环境黑盒 E2E（tests/e2e_full，25 场景串行）
+      真实进程全链路：宿主+Connect+4 插件二进制+FakeIM 模拟器。
+      预热构建 5 个二进制（场景内冷编译会阻塞 runtime）；--test-threads=1 串行
+      （并发拉 25 份进程，2 核 runner 资源耗尽）；Connect 缺失时 --skip 两个
+      依赖 Connect 二进制的场景（其余 23 个照常跑）。详见 e2e-production.md
 [4/4] Connect cargo test                         169 个测试
       单元 166 + dual_process_e2e（3个，双真进程握手）
 ```
@@ -33,7 +38,9 @@ CONNECT_DIR=/path/to/NyaNyaBotConnect ./scripts/ci-test.sh
 - **cargo 探测**：脚本依次找 `CARGO_BIN` 环境变量 → PATH → `/opt/homebrew/bin/cargo` →
   `zsh -l -c 'command -v cargo'`。本地 macOS（cargo 在 homebrew 且需登录 shell）与
   CI ubuntu（cargo 在 PATH）都能直接跑。
-- **Connect 缺失时**：找不到会打警告并跳过第 4 层，不阻塞前三层。
+- **Connect 缺失时**：找不到会打警告并跳过第 4 层；3.5 层只 `--skip` 依赖 Connect 二进制的
+  `scenario_connect_noise_full_chain` / `scenario_lifecycle_heartbeat_timeout` 两个场景，
+  其余 23 个黑盒场景照常跑，不阻塞前三层。
 - **postgres_logs**：凭 `NYANYABOT_TEST_DATABASE_URI`（缺省
   `postgres://amiabot:amiabot_password@127.0.0.1:5432/amiabot`）；连不上自动 skip，
   CI 起 Postgres 服务后即真跑。

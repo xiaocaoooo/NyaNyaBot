@@ -1,6 +1,6 @@
 # 生产环境 E2E 测试体系（tests/e2e_full/）
 
-> 状态：**19 场景全绿**（约 60s，串行；45 功能点 100% 覆盖）。本文是完整交接文档：
+> 状态：**25 场景全绿**（约 72s，串行；45 功能点 100% 覆盖 + 协议矩阵 + 压力边界 + 去重统计）。本文是完整交接文档：
 > 场景矩阵、生产知识、测试体系自身抓出的缺陷全记录。
 > 新增场景/排查失败时**必读**。
 
@@ -22,7 +22,7 @@
        └─ 断言面：ImRecord 留档所有 action 调用（文本/群号可过滤）
 ```
 
-## 二、场景矩阵（12 个，crates/nyanyabot/tests/e2e_full/）
+## 二、场景矩阵（25 个，crates/nyanyabot/tests/e2e_full/）
 
 | 场景 | 文件 | 验证什么 |
 |---|---|---|
@@ -50,6 +50,13 @@ message_sent | scenario_events.rs | 到达事件监听 + **不**触发命令（G
 E3 overrides 正则 | scenario_platform_ops.rs | {pattern,replacement} 改写 echo [up] $1 |
 双bot人格 | scenario_platform_ops.rs | NapCat+Lagrange 同宿主各自回显+串扰反断言 |
 重启持久化 | scenario_platform_ops.rs | 改配置→重启→新前缀 v2 生效 |
+Milky 全链 | scenario_protocols.rs | message_scene=friend→private / HTTP API 回显 / get_status |
+Satori 全链 | scenario_protocols.rs | /v1/events WS + IDENTIFY 握手 + 通配 API 回显 |
+Satori 未知事件兜底 | scenario_protocols.rs | meta_event/unknown 不丢弃（unknown 订阅兜底） |
+10KB 长消息 | scenario_edge.rs | 100 段数组混合（at/text/reply）→ content 提取不截断 |
+冷启动竞态 | scenario_edge.rs | 端口半就绪即连即发（call_with_bot 2s 窗口兜底） |
+real_seq 去重 | scenario_edge.rs | 同 seq 推两次只处理一次 |
+stats 递增 | scenario_edge.rs | full_stat 两次 recv_count 严格递增 |
 
 ## 三、e2eprobe 插件（crates/nyanyabot-plugin-e2eprobe/）
 
@@ -115,17 +122,22 @@ identified 晚于 hello 竞态 | 握手瞬间 hello 赶不上异步 identified �
 3. 中转仓（/tmp/nnbc_push）推送 Connect 前 `diff -rq` 核对 src/ 与 tests/。
 4. 串行锁下的失败定位：`cargo test --test e2e_full scenario_xxx` 单跑。
 
-## 七、运行与 CI 接入（待办）
+## 七、运行与 CI 接入（已闭环）
 
 ```bash
 # 本地全量
 zsh -l -c 'cargo test -p nyanyabot --test e2e_full'
 # 单场景
 zsh -l -c 'cargo test -p nyanyabot --test e2e_full scenario_connect'
+# CI 全链门槛（含 e2e_full 3.5 层）
+./scripts/ci-test.sh
 ```
 
 - PG 落库场景读 `NYANYABOT_TEST_DATABASE_URI`（CI workflow 已注入）
-- 计划：接入 `scripts/ci-test.sh` 作为 3.5 层（宿主单测 3 与 Connect 4 之间）
+- 已接入 `scripts/ci-test.sh` 3.5 层（宿主单测 3 与 Connect 4 之间）：
+  预热构建 5 个二进制（宿主+4 插件，场景内冷编译会阻塞 runtime 吃光预算）；
+  `--test-threads=1` 串行（并发拉 25 份进程，2 核 runner 资源耗尽）；
+  Connect 缺失时 `--skip` 两个依赖 Connect 二进制的场景，其余 23 个照常跑
 
 ## 八、相关文档
 

@@ -3,9 +3,9 @@
 //! 出站链路原本只做到「OneBot action → Satori method」，回来的 `data` 仍是 Satori
 //! 原生结构。本模块补的是最后一段：把 `data` 造型成插件期望的 OneBot v11 形状。
 //!
-//! 入参的 `action` 是 **OneBot action 名**（与 [`super::translate::translate_action`]
-//! 同一个字符串），这样 Milky / Satori 两个适配器的造型表写法一致，调用方也不必
-//! 关系 method 名。
+//! 入参的 `action` 是 **OneBot action 名**（与
+//! [`nyanyabot_connect::satori_translate::translate_action`] 同一个字符串），这样
+//! Milky / Satori 两个适配器的造型表写法一致，调用方也不必关系 method 名。
 //!
 //! 三个 Satori 侧的坑（来自 `@satorijs/protocol` 的 TS 声明）：
 //!

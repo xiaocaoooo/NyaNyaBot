@@ -513,6 +513,7 @@ pub mod ev {
 // 共用泵：FakeIM 作为反向 WS client 连宿主（应答 action + 推事件）
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct RevWsLink {
     pub handle: ImHandle,
     push_tx: tokio::sync::mpsc::UnboundedSender<Value>,

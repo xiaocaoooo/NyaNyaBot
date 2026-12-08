@@ -1,12 +1,15 @@
 //! Satori 协议适配器。
 //!
 //! 协议来源：`@satorijs/protocol@1.7.0`（传输/结构）+ `@satorijs/element@3.2.0`
-//! （消息元素语法）。三块内容分工：
+//! （消息元素语法）。翻译实现（事件/动作双向映射、消息元素编解码）统一住在
+//! [`nyanyabot_connect::satori_translate`] 共享 crate，宿主不再重复持有副本——
+//! 与 Milky/Connect 走同一套「协议翻译在 connect crate、宿主只做适配器接线」
+//! 的职责边界（见 .agents/docs/responsibility-boundary.md）。本模块分工：
 //!
-//! - [`element`]：消息元素模型与 XHTML 风格字符串编解码
 //! - [`api`]：HTTP 客户端（`POST /v1/{method}`），错误归一化成 OneBot 语义
-//! - [`translate`]：OneBot v11 ⇄ Satori 的双向纯函数翻译
 //! - `response`：Satori 响应体 → OneBot v11 形状的造型（`shape_onebot_data`）
+//! - `Self`（本适配器）：WS 事件循环（IDENTIFY/READY/PING）、把翻译结果
+//!   接到 [`EventSink`]，并把 OneBot 动作转成 Satori API 调用
 //!
 //! # 事件流
 //!

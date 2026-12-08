@@ -75,7 +75,7 @@ log "clippy 通过（零告警）"
 
 # ---------- 第 3 层：宿主全量测试（单元 + 集成）----------
 log "── [3/4] 宿主 cargo test --workspace（单元 + 集成 e2e；不含 e2e_full 场景）"
-# e2e_full 的 12 个生产场景留到 3.5 层独占跑：它们拉真实宿主/插件进程，
+# e2e_full 的 25 个生产场景留到 3.5 层独占跑：它们拉真实宿主/插件进程，
 # 与其余测试并行会在 2 核 runner 上抢 CPU 导致等待超时（实测 6/12 失败）。
 # 所有场景函数名以 scenario_ 开头，--skip 不会误伤（已 grep 验证）。
 cd "$HOST_DIR"
@@ -104,10 +104,15 @@ if [[ -n "$CONNECT_DIR" ]]; then
 fi
 cd "$HOST_DIR"
 "$CARGO" build -p nyanyabot -p nyanyabot-plugin-echo     -p nyanyabot-plugin-configdump -p nyanyabot-plugin-e2eprobe -p nyanyabot-plugin-e2efull 2>&1 | tail -2 || true
+# Connect 缺失时跳过依赖 nyanyabot-connect 二进制的 2 个场景（其余 23 个场景不依赖 Connect）。
+E2E_SKIP=()
+if [[ -z "$CONNECT_DIR" ]]; then
+    E2E_SKIP+=(--skip scenario_connect_noise_full_chain --skip scenario_lifecycle_heartbeat_timeout)
+fi
 set +e
-# --test-threads=1：libtest 并发会同时拉 12 份宿主+插件进程（即使场景体
+# --test-threads=1：libtest 并发会同时拉 25 份宿主+插件进程（即使场景体
 # 有 E2E_SERIAL 串行锁，进程启动本身也并发），2 核 runner 直接资源耗尽。
-E2E_OUTPUT=$("$CARGO" test -p nyanyabot --test e2e_full -- --test-threads=1 2>&1)
+E2E_OUTPUT=$("$CARGO" test -p nyanyabot --test e2e_full -- --test-threads=1 ${E2E_SKIP[@]+"${E2E_SKIP[@]}"} 2>&1)
 E2E_STATUS=$?
 set -e
 echo "$E2E_OUTPUT" | grep -E "^test scenario|^test result: (ok|FAILED)" || true

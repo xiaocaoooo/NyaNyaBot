@@ -7,10 +7,10 @@
 
 ## 一、总体覆盖
 
-| 侧 | 单元测试 | 集成测试 |
-|---|---|---|
-`nyanyabot-connect` | 104 | 3（`tests/dual_process_e2e.rs`）|
-`nyanyabot`（宿主） | 274 | 6 个集成测试文件 |
+| 侧 | 单元测试 | 集成测试 | 黑盒 E2E |
+|---|---|---|---|
+`nyanyabot-connect` | 104 | 3（`tests/dual_process_e2e.rs`）| — |
+`nyanyabot`（宿主） | 245 | 13 个集成测试二进制（`tests/*.rs`，ci-test.sh 3 层 282 全含）| 25 场景（`tests/e2e_full/`，3.5 层，见 `e2e-production.md`）|
 
 ---
 
@@ -134,6 +134,21 @@ Connect 只做管道：事件原样包装成 `Message::Event` | `bridge::tests::
 内建 `get_capabilities` 动作 | `get_capabilities_action_returns_registered_adapters` |
 
 > 注：`lookup_group_name` / `all_bots` 的聚合语义目前**没有独立单测**（见 §十一）。
+
+## 十之二、`e2e-production.md`（25 场景黑盒 E2E）
+
+> 本矩阵的场景 → 测试名映射即 `e2e-production.md` §二的「场景矩阵」25 行，
+> 每行的场景名就是 `#[tokio::test]` 测试函数名（`scenario_*`）。
+> CI 跑法与预热/串行/Connect 缺失降级策略见 `ci-testing.md` §一 3.5 层。
+
+| 契约（e2e-production.md 章节） | 对应测试 |
+|---|---|
+45 功能点 100% 覆盖 + FakeIM 三形态 | `e2e-production.md` §二 25 行矩阵逐一映射（`--test-threads=1` 串行全跑）|
+失败路径必须 stop（§六.1） | `scenario_edge.rs` 4 场景已补 body 抽取 + 无条件 teardown（本轮 review 修复）|
+1404 拦截绝不达模拟器 | `scenario_messages` 的 `probe_call` 不支持 action 路径 |
+PG 落库优雅跳过 | `scenario_persist` 读 `NYANYABOT_TEST_DATABASE_URI` 不可达时跳过 |
+去重语义 | `scenario_dedup`（同 real_seq 两次只处理一次）|
+stats 递增 | `scenario_stats_increment`（两次 full_stat recv_count 严格递增）|
 
 ## 十一、无法或不适合单测的部分（及原因）
 

@@ -56,7 +56,7 @@ where
 use std::net::{TcpListener as StdTcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
@@ -240,41 +240,6 @@ fn dump_lines(path: &Path, want: usize) {
         }
     } else {
         eprintln!("（日志不存在：{}）", path.display());
-    }
-}
-
-pub struct ProcSet {
-    pub procs: Mutex<Vec<ManagedProc>>,
-}
-
-impl Default for ProcSet {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ProcSet {
-    pub fn new() -> Self {
-        Self {
-            procs: Mutex::new(Vec::new()),
-        }
-    }
-
-    pub fn add(&self, p: ManagedProc) {
-        self.procs.lock().unwrap().push(p);
-    }
-
-    /// 全停止 + 检查存活状态。失败场景下先 dump 再停。
-    pub async fn teardown(self, on_fail: bool) {
-        let mut procs = self.procs.into_inner().unwrap();
-        if on_fail {
-            for p in &procs {
-                p.dump_tail(40);
-            }
-        }
-        for p in procs.iter_mut() {
-            let _ = p.stop().await;
-        }
     }
 }
 
