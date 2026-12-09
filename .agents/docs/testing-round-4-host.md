@@ -1,0 +1,111 @@
+# 宿主补测第四轮（round 3，进行中）
+
+工作目录：`NyaNyaBot-wt`（worktree，分支 `review-fixes`）
+Connect 侧：`../NyanyaBotConnect`（**不是 git 仓库**，靠快照比对）
+范围：**只加 `#[cfg(test)]` 测试代码，零生产码改动**；所有变更先过目再 push。
+
+> 本文档是**实时交接**用，收口前状态以本文为准、数字仍在变。
+> 上一轮记录见 `testing-round-3.md`（615 那一轮）。
+
+## 1. 当前状态
+
+| 侧 | 基线 | 当前 | 状态 |
+| --- | --- | --- | --- |
+| 宿主 `nyanyabot --lib` | 615 | **722** | 8/8 目标文件写完，子代理 `host-tests-r4` 自验中 |
+| Connect `--lib` | 455 | **530** | **已完全收口**（fmt/clippy/test/零生产改动/宿主牵连编译 全部复跑过） |
+
+宿主本轮覆盖的 8 个文件（基线 → 现在）：
+
+| 文件 | 基线 | 现在 |
+| --- | --- | --- |
+| `onebot/reversews/mod.rs` | 10 | 27（另新建 `reversews/socket_tests.rs`，9 测，已 `#[cfg(test)] mod socket_tests;` 登记） |
+| `reaction/mod.rs` | 6 | 29 |
+| `protocol/milky/response.rs` | 10 | 21 |
+| `protocol/satori/response.rs` | 11 | 26 |
+| `protocol/milky/mod.rs` | 8 | 17 |
+| `onebot/transport.rs` | 11 | 16 |
+| `protocol/connect/mod.rs` | 8 | 20 |
+| `app.rs` | 10 | 17 |
+
+Connect 本轮覆盖：`config.rs`、`bridge/*`、`downstream/onebot_multi.rs` 等（详见
+`NyanyaBotConnect/.agents/docs/testing-round-4-connect.md`）。
+
+## 2. 收口怎么跑（**接手人照这个执行**）
+
+```bash
+bash /tmp/converge3.sh          # 9 项判据，每项显式打印退出码
+```
+
+若 `/tmp` 已被清，逐项手跑（顺序即判据）：
+
+```bash
+cargo fmt --all -- --check
+cargo clippy -p nyanyabot --all-targets --quiet     # 必须 --all-targets
+cargo test -p nyanyabot --lib --quiet
+python3 scripts/verify-prod-untouched.py "$PWD"      # 零生产改动（已落库）
+python3 scripts/check-orphan-rs.py crates/nyanyabot crates/nyanyabot-plugin-e2efull ../NyanyaBotConnect \
+        --allow src/downstream/satori_translate.rs   # 第 0 层孤儿机检
+# Connect 侧（在该仓库内无参跑）
+python3 scripts/verify-snapshot-untouched.py         # 对照 /tmp/nny-connect-pristine 快照
+bash scripts/ci-test.sh                              # 全 4 层
+# 收口后再清缓存（清早了会逼重编）
+cargo clean && rm -rf target
+```
+
+## 3. 两个验证器（本轮从 /tmp 落库，防交接丢失）
+
+- `scripts/verify-prod-untouched.py`：对**git 仓库**，剥离 `#[cfg(test)]` 后与 HEAD **逐字节**比对。
+  只比 `src/**`（`tests/**` 本身就是测试目标，纳入是范畴错误）。
+- `scripts/verify-snapshot-untouched.py`：对**非 git 的 Connect**，对照快照做同样的剥离比对。
+  **两个参数都是仓库根**，脚本内部自己拼 `src/`；错误路径是**响亮失败**，不会静默放行。
+
+**已知盲区（必须人工补一步）**：宿主版只比 `git diff`，**看不见新增的未跟踪文件**。
+收口前务必跑：
+
+```bash
+git ls-files --others --exclude-standard -- 'crates/*/src/*.rs'
+```
+
+逐个确认是纯测试文件（判据：顶层 `pub` 条目数为 0）。本轮唯一命中
+`onebot/reversews/socket_tests.rs` 已核验：顶层 `pub` 0 个、9 测、仅经 `#[cfg(test)] mod` 挂载。
+
+## 4. 本轮 CI 侧落地
+
+| 提交 | 内容 |
+| --- | --- |
+| `f1257a2` | 孤儿 `.rs` 机检接为 `ci-test.sh` 第 0 层 |
+| `c6cf412` | 3.5 层 **e2e 残留进程净增门禁**：跑前后各数一次 `ppid==1` 的 nyanyabot 进程，净增 > 0 即 fail；`E2E_LEAK_GATE=0` 可临时关闭 |
+| `0fe2037` | **修场景计数少算**：旧口径只 grep `main.rs` 得 28，真值 30（场景同时定义在 `scenario_*.rs`）；改为按目录统计 |
+| `4dc4803` | `[dev-dependencies] tokio` 补 `features = ["test-util"]`（`full` **不含**它，否则 `start_paused` 编译失败） |
+
+残留计数的两条硬口径：**只取差值**（本机有 1800+ 历史孤儿，绝对值无信号）；
+**只能按 `ppid==1` + comm 数**（插件 `argv[0]` 是相对路径 `plugins/...`，
+`grep target/debug/nyanyabot` 会**结构性扫不到插件**，本仓库曾因此误报「零残留」）。
+
+## 5. 断言纪律（本轮强化）
+
+- 禁止 `assert!(x.is_ok())` / `is_empty()` 这类弱断言，除非该谓词恰是精确后件。
+- `is_err()` 必须回答「**错在哪**」：三态错误（如 `TryRecvError::Empty/Disconnected/Closed`）
+  必须写成 `matches!(…, Err(TryRecvError::Closed))`。
+- **新建 `.rs` 必须被 `mod` 声明**，否则完全不参与编译（第 0 层已机检）。
+- **「禁止固定 sleep」的准确边界**：禁的是「**断言之前** sleep 固定时长然后赌副作用已发生」；
+  **允许且推荐**在 `start_paused` 下让**被 spawn 的参与者**按虚拟时间推进、再用条件等待收敛。
+  范例见 `reversews/mod.rs` 的
+  `call_with_bot_waits_out_the_identify_window_instead_of_failing_fast`（复刻 PR #22 的
+  `identified` 竞态事故）。措辞不含这个边界会把好代码一起禁掉。
+- 基于 `SystemTime` 的分支**不可**虚拟时间化，别硬凑 `start_paused`。
+
+## 6. 待用户决策（均未擅自修改）
+
+1. 登录后 `GET /api/config` 回显**明文 webui 密码**（已行为锁定 + 更正文档假断言 `37799dc`）
+2. Connect `https →` 明文 `ws://` **静默降级**（推荐方案：与同 struct 的 `http_post` 口径一致直接拒绝）
+3. 删除 Connect 死文件 `src/downstream/satori_translate.rs`（200 行、不参与编译；删时同步移除 allowlist 条目）
+4. `key_id_bytes` 多字节 UTF-8 下 **panic**（`config.rs:82-95`，字节长度闸门 + 字节下标切片）
+5. `webui.rs` spawn 在 bind **之前**返回 Ok ⇒ 端口被占仍报「启动成功」
+6. 状态行不可解析时合成 `retcode: 0`（fail-open 误判）
+
+## 7. 我这几轮反复踩的坑（元教训）
+
+**报警出现先质疑工具，再质疑人。** 已四次遇到「计数/工具说谎而结论看似合理」：
+分块正则双倍误切、管道取错退出码、mtime 字符串排序、把测试模块的 `///` 注释误判成生产码改动。
+任何计数在引用前必须能被**另一个独立口径**复现——单一口径自洽不等于正确。
