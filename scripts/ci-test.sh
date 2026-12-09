@@ -58,7 +58,7 @@ CONNECT_DIR="${CONNECT_DIR:-$(cd "$HOST_DIR/.." && pwd)/NyaNyaBotConnect}"
 
 [[ -d "$HOST_DIR/crates/nyanyabot" ]] || fail "宿主目录结构异常：$HOST_DIR"
 if [[ ! -d "$CONNECT_DIR/src" ]]; then
-    log "警告：未找到 Connect 仓库（$CONNECT_DIR），将跳过第 4 层 Connect 测试"
+    log "警告：未找到 Connect 仓库（${CONNECT_DIR}），将跳过第 4 层 Connect 测试"
     CONNECT_DIR=""
 else
     log "宿主   = $HOST_DIR"
@@ -85,10 +85,20 @@ if [[ -s "$SCRIPT_DIR/check-orphan-rs.py" ]]; then
       "${ORPHAN_ALLOW[@]}" \
       || fail "存在孤儿 .rs 文件：它们不参与编译，测试不会执行、错误也不会被发现"
   else
-    log "跳过（未找到 $PYTHON_BIN）"
+    log "跳过（未找到 ${PYTHON_BIN}）"
   fi
 else
   log "跳过（scripts/check-orphan-rs.py 不存在）"
+fi
+
+# ---- 第 0 层附加：bash 3.2 变量解析隐患机检 ----
+# macOS 自带 bash 3.2 解析「变量引用未加花括号且紧跟全角字符」时，会把该字符首字节
+# 吞进变量名，配合 set -u 直接中断脚本。本仓库真实踩过：e2e 全部跑完后，残留检查那行
+# log 让脚本当场退出、第 4 层 Connect 静默未跑，而退出码又被管道吃掉，看起来像跑完了。
+# 这类写法多发于**失败路径的报错语句**——最需要它说话时它自己先崩，把真故障盖掉。
+if [[ -s "$SCRIPT_DIR/check-bash-multibyte.py" ]]; then
+  "${PYTHON_BIN:-python3}" "$SCRIPT_DIR/check-bash-multibyte.py" "$SCRIPT_DIR"/*.sh \
+    || fail "shell 脚本里有变量未加花括号且紧跟全角字符的写法：macOS bash 3.2 会把它当成未定义变量并中断脚本。修法：改成带花括号的形式"
 fi
 
 # ---------- 第 1 层：格式 ----------
@@ -117,7 +127,7 @@ log "── [3/4] 宿主 cargo test --workspace（单元 + 集成 e2e；不含 e
 E2E_MAIN_DIR="$HOST_DIR/crates/nyanyabot/tests/e2e_full"
 E2E_MAIN="$E2E_MAIN_DIR/main.rs"
 if [[ ! -d "$E2E_MAIN_DIR" ]]; then
-    log "警告：未找到 $E2E_MAIN_DIR，e2e 层将无从运行"
+    log "警告：未找到 ${E2E_MAIN_DIR}，e2e 层将无从运行"
 fi
 cd "$HOST_DIR"
 set +e
@@ -127,7 +137,7 @@ set -e
 echo "$TEST_OUTPUT" | grep -E "^test result|Running tests/" || true
 PASSED=$(echo "$TEST_OUTPUT" | grep -E "^test result" | awk -F'[ ;]' '{p+=$4} END{print p+0}')
 FAILED_TOTAL=$(echo "$TEST_OUTPUT" | grep -E "^test result" | awk -F'[ ;]' '{f+=$6} END{print f+0}')
-[[ $TEST_STATUS -eq 0 ]] || fail "宿主测试退出码非零（$TEST_STATUS）"
+[[ $TEST_STATUS -eq 0 ]] || fail "宿主测试退出码非零（${TEST_STATUS}）"
 [[ $FAILED_TOTAL -eq 0 ]] || fail "宿主测试有 $FAILED_TOTAL 个失败"
 log "宿主全部通过：$PASSED 个测试（含集成 e2e）"
 
@@ -188,7 +198,7 @@ echo "$E2E_OUTPUT" | grep -E "panicked at" -A26 || true
 # 管道再触发 set -e 静默退出。子 shell 分组 + || true 归零返回码。
 E2E_FAILED=$(echo "$E2E_OUTPUT" | { grep -E "^test result: FAILED" || true; } | awk -F'[ ;]' '{f+=$6} END{print f+0}')
 E2E_PASSED=$(echo "$E2E_OUTPUT" | grep -E "^test result" | awk -F'[ ;]' '{p+=$4} END{print p+0}')
-[[ $E2E_STATUS -eq 0 ]] || fail "e2e_full 退出码非零（$E2E_STATUS）——输出尾部见上"
+[[ $E2E_STATUS -eq 0 ]] || fail "e2e_full 退出码非零（${E2E_STATUS}）——输出尾部见上"
 [[ $E2E_FAILED -eq 0 ]] || fail "e2e_full 有 $E2E_FAILED 个场景失败"
 log "e2e_full 全部通过：$E2E_PASSED 个场景"
 PASSED=$((PASSED + E2E_PASSED))
@@ -199,7 +209,10 @@ PASSED=$((PASSED + E2E_PASSED))
 # 不能只靠人自觉。
 ORPHANS_AFTER=$(count_orphans)
 ORPHAN_DELTA=$((ORPHANS_AFTER - ORPHANS_BEFORE))
-log "e2e 残留进程检查：跑前 $ORPHANS_BEFORE → 跑后 $ORPHANS_AFTER（净增 $ORPHAN_DELTA）"
+# 注意：变量必须写成 ${VAR} 花括号形式。macOS 自带 bash 3.2 在 `$VAR` 紧跟**多字节字符**
+# （这里是全角括号「（」）时，会把该字符的首字节吞进变量名，配合 set -u 直接报
+# unbound variable 并中断整个脚本——本仓库真实踩过，症状是 e2e 跑完后第 4 层静默不执行。
+log "e2e 残留进程检查：跑前 ${ORPHANS_BEFORE} → 跑后 ${ORPHANS_AFTER}（净增 ${ORPHAN_DELTA}）"
 if [[ $ORPHAN_DELTA -gt 0 && "${E2E_LEAK_GATE:-1}" == "1" ]]; then
     fail "e2e 泄漏了 $ORPHAN_DELTA 个孤儿进程（ppid==1）。检查 ManagedProc::stop 是否仍走 process_group(0)+组杀；若场景新增了自行 spawn 的进程，必须纳入 Rig/ManagedProc 生命周期。排查可用 scripts/check-orphan-procs.sh"
 fi
@@ -215,7 +228,7 @@ if [[ -n "$CONNECT_DIR" ]]; then
     echo "$CT_OUTPUT" | grep -E "^test result" || true
     CT_PASSED=$(echo "$CT_OUTPUT" | grep -E "^test result" | awk -F'[ ;]' '{p+=$4} END{print p+0}')
     CT_FAILED=$(echo "$CT_OUTPUT" | grep -E "^test result" | awk -F'[ ;]' '{f+=$6} END{print f+0}')
-    [[ $CT_STATUS -eq 0 ]] || fail "Connect 测试退出码非零（$CT_STATUS）"
+    [[ $CT_STATUS -eq 0 ]] || fail "Connect 测试退出码非零（${CT_STATUS}）"
     [[ $CT_FAILED -eq 0 ]] || fail "Connect 测试有 $CT_FAILED 个失败"
     log "Connect 全部通过：$CT_PASSED 个测试"
 
