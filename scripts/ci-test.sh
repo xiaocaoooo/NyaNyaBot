@@ -146,7 +146,9 @@ if [[ -n "$CONNECT_DIR" ]]; then
 fi
 cd "$HOST_DIR"
 "$CARGO" build -p nyanyabot -p nyanyabot-plugin-echo     -p nyanyabot-plugin-configdump -p nyanyabot-plugin-e2eprobe -p nyanyabot-plugin-e2efull 2>&1 | tail -2 || true
-# Connect 缺失时跳过依赖 nyanyabot-connect 二进制的 2 个场景（其余 23 个场景不依赖 Connect）。
+# Connect 缺失时跳过依赖 nyanyabot-connect 二进制的 2 个场景；其余场景都不依赖
+# Connect。**这里刻意不写「其余 N 个」**——场景数一直在涨（19→25→28），写死的数字
+# 必然变成假话；需要精确数就用上面现场算出的 $SCENARIO_COUNT 减去 2。
 E2E_SKIP=()
 if [[ -z "$CONNECT_DIR" ]]; then
     E2E_SKIP+=(--skip scenario_connect_noise_full_chain --skip scenario_lifecycle_heartbeat_timeout)

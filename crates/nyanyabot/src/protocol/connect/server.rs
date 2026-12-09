@@ -316,4 +316,176 @@ mod tests {
         // 但保留 StatusCode 供将来非 WS 的健康检查使用。
         assert_eq!(axum::http::StatusCode::UNAUTHORIZED.as_u16(), 401);
     }
+
+    fn sink() -> EventSink {
+        Arc::new(|_| {})
+    }
+
+    fn state_with(listen_addr: &str) -> Arc<ServerState> {
+        Arc::new(ServerState {
+            settings: ConnectSettings {
+                listen_addr: listen_addr.into(),
+                ..Default::default()
+            },
+            local_private: vec![0u8; 32],
+            peers: HashMap::new(),
+            sink: sink(),
+            link: Arc::new(tokio::sync::RwLock::new(None)),
+        })
+    }
+
+    #[tokio::test]
+    async fn start_rejects_unparsable_listen_addr_before_spawning() {
+        // 地址解析必须**在 tokio::spawn 之前**完成：否则错误只出现在日志里，
+        // 调用方拿到 Ok(handle) 却永远等不到监听，表现为「配了但连不上」。
+        // 这里不 bind 任何端口——走的正是 spawn 之前的 return 分支。
+        for bad in ["not-an-address", "", ":1", "127.0.0.1", "999.1.1.1:80"] {
+            let err = start(state_with(bad))
+                .expect_err("{bad} 不是合法的 SocketAddr，start 必须同步报错");
+            assert!(
+                err.to_string().contains("invalid connect listen addr"),
+                "地址 `{bad}` 的错误信息应明确指出是监听地址问题，实际：{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn hex_pads_zero_and_keeps_lowercase() {
+        // 日志里用 hex(key_id) 定位端点：缺前导零会让 0x0a 打成 "a"，
+        // 运维照抄去配置 peers 就会对不上。
+        assert_eq!(hex(&[0x0a, 0x00, 0xf0]), "0a00f0");
+        assert_eq!(hex(&[0xAB; KEY_ID_LEN]), "abababababababab");
+        assert_eq!(hex(&[0xAB; KEY_ID_LEN]).len(), KEY_ID_LEN * 2);
+        // 空切片与全零要能区分（全零是合法 key_id，不是「没有 key_id」）
+        assert_eq!(hex(&[0u8; KEY_ID_LEN]), "0000000000000000");
+    }
+
+    #[test]
+    fn frame_reexports_are_usable_by_upper_layers() {
+        // `pub use frame::{decode_frame, encode_frame}` 是给上层（适配器/测试）的入口，
+        // 一旦有人删掉这行 re-export，上层就得自己去够 connect::frame。
+        let ct = vec![0x5Au8; frame::MIN_CIPHERTEXT + 8];
+        let framed = encode_frame(&ct).expect("re-exported encode");
+        assert_eq!(framed.len(), frame::LEN_PREFIX + ct.len());
+        let (back, consumed) = decode_frame(&framed).expect("decode").expect("complete");
+        assert_eq!(back, ct.as_slice());
+        assert_eq!(consumed, framed.len());
+
+        // 上限语义也必须一致：超过 Noise 单帧上限要报错
+        assert!(encode_frame(&vec![0u8; frame::MAX_CIPHERTEXT + 1]).is_err());
+    }
+
+    #[test]
+    fn connect_transport_alias_names_the_crypto_transport() {
+        // 类型别名靠「能否互相赋值」来锁定：同型才编译得过。
+        // 将来若把别名改成自定义包装，这个断言会直接编译失败而不是悄悄漂移。
+        let aliased: Option<ConnectTransport> = None;
+        let concrete: Option<nyanyabot_connect::crypto::Transport> = aliased;
+        assert!(concrete.is_none());
+    }
+
+    #[test]
+    fn ws_binary_frame_carries_arbitrary_bytes() {
+        // 本模块的地基假设：Noise 帧字节流靠 WsMessage::Binary 原样承载。
+        // 若换成 Text 或被 UTF-8 校验拦下，poll_write/poll_read 双双失效。
+        // 注：本版本 axum 的 `Message` 没有 `is_binary()`，只能按变体判定，
+        // 而 poll_read 也正是 `match msg { WsMessage::Binary(..) => .. }` 这么写的。
+        let raw: Vec<u8> = vec![0x00, 0xFF, 0x7F, 0x80, 0x01];
+        let msg = WsMessage::Binary(raw.clone().into());
+        assert!(
+            matches!(msg, WsMessage::Binary(_)),
+            "Connect 只用 Binary 帧"
+        );
+        match msg {
+            WsMessage::Binary(data) => assert_eq!(
+                data.as_ref(),
+                raw.as_slice(),
+                "字节必须原样承载，含非法 UTF-8 序列也不能被改写"
+            ),
+            _ => unreachable!("上面刚断言过是 Binary"),
+        }
+        // 非二进制帧类型必须可区分（poll_read 靠这个把它们跳过）
+        assert!(!matches!(
+            WsMessage::Text("hi".into()),
+            WsMessage::Binary(_)
+        ));
+        assert!(!matches!(WsMessage::Close(None), WsMessage::Binary(_)));
+        assert!(!matches!(
+            WsMessage::Ping(vec![1].into()),
+            WsMessage::Binary(_)
+        ));
+        assert!(!matches!(
+            WsMessage::Pong(vec![1].into()),
+            WsMessage::Binary(_)
+        ));
+    }
+
+    #[test]
+    fn ws_byte_stream_satisfies_link_driver_bounds() {
+        // 实测发现（按实现锁定）：`WsByteStream` 是 `Send` 但**不是 `Sync`**，
+        // 因为 axum 的 `WebSocket` 内部是 `Box<dyn hyper::upgrade::Io + Send>`，
+        // 那个 trait object 只保证 Send。生产路径不受影响：
+        // `accept_handshake` 只要 `AsyncRead + AsyncWrite + Unpin`，
+        // `spawn_link` 只要 `AsyncRead + AsyncWrite + Send + Unpin + 'static`，
+        // 流被 `tokio::io::split` 后各自只被一个任务独占。
+        //
+        // 这条测试锁的是「适配器 ↔ 链路驱动」的能力边界：
+        // 若哪天有人给 spawn_link 加 `Sync` 要求，这里会直接编译失败而不是线上炸。
+        fn assert_handshake_compat<S: AsyncRead + AsyncWrite + Unpin>() {}
+        fn assert_link_compat<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>() {}
+        assert_handshake_compat::<WsByteStream>();
+        assert_link_compat::<WsByteStream>();
+    }
+
+    #[test]
+    fn server_state_is_send_sync_static_for_axum_state() {
+        // `Arc<ServerState>` 会作为 axum 的 State 跨任务共享；
+        // 谁要是往里塞 `Rc`/`RefCell`，这个测试会**编译失败**而不是运行时炸。
+        fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+        assert_send_sync_static::<ServerState>();
+        assert_send_sync_static::<LinkSlot>();
+
+        let st = state_with("127.0.0.1:9443");
+        assert_eq!(st.settings.listen_addr, "127.0.0.1:9443");
+        assert!(
+            st.link.try_read().expect("链路槽可随时读").is_none(),
+            "未建立连接时链路槽必须为空"
+        );
+    }
+
+    #[test]
+    fn peer_table_is_keyed_by_exact_eight_byte_key_id() {
+        // peers 表的键是 [u8; 8]，差一个字节就是「不存在」——
+        // 而握手对外的错误统一是 handshake rejected，不泄露存在性，
+        // 所以这里只能从表本身锁定：精确命中/近似不命中。
+        let mut peers: HashMap<[u8; KEY_ID_LEN], (Vec<u8>, Vec<u8>)> = HashMap::new();
+        let key_id = [0x01u8; KEY_ID_LEN];
+        peers.insert(key_id, (vec![2u8; 32], vec![3u8; 32]));
+
+        let st = Arc::new(ServerState {
+            settings: ConnectSettings::default(),
+            local_private: vec![0u8; 32],
+            peers,
+            sink: sink(),
+            link: Arc::new(tokio::sync::RwLock::new(None)),
+        });
+
+        let (pub_key, psk) = st.peers.get(&key_id).expect("精确 key_id 必须命中");
+        assert_eq!(pub_key.len(), 32, "对端静态公钥按 32 字节存");
+        assert_eq!(psk.len(), 32, "PSK 按 32 字节存");
+
+        let mut near = key_id;
+        near[7] ^= 0x01;
+        assert!(
+            !st.peers.contains_key(&near),
+            "最后一字节不同就是另一个端点"
+        );
+
+        // 全零 key_id 是合法键，不能当「未设置」处理
+        let zero = [0u8; KEY_ID_LEN];
+        assert!(
+            !st.peers.contains_key(&zero),
+            "没登记过的全零 id 也必须拒绝"
+        );
+    }
 }

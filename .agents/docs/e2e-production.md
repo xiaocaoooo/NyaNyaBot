@@ -1,8 +1,13 @@
 # 生产环境 E2E 测试体系（tests/e2e_full/）
 
-> 状态：**25 场景全绿**（约 72s，串行；45 功能点 100% 覆盖 + 协议矩阵 + 压力边界 + 去重统计）。本文是完整交接文档：
+> 状态：**28 场景全绿**（串行约 74s，多次实测落在 73.75–81.07s 区间；45 功能点覆盖 + 协议矩阵 + 压力边界 +
+> 去重统计 + 命令表情 + 宿主内建动作 + `native:` 逃生门）。本文是完整交接文档：
 > 场景矩阵、生产知识、测试体系自身抓出的缺陷全记录。
 > 新增场景/排查失败时**必读**。
+>
+> 场景数**不要手改本行以下的标题数字**去追平脚本：`scripts/ci-test.sh` 用
+> `grep -c '^async fn scenario_' main.rs` 现场计数，文档这两处（状态行 + 第二节
+> 标题）是唯一需要人工同步的地方——加/删场景时一起改，别只改一处。
 
 ## 一、定位与形态
 
@@ -15,6 +20,7 @@
   ├─ 端口分配 / 工作区沙盒（每场景独立 tempdir）
   ├─ ManagedProc（spawn → stdout/stderr 落盘 → 失败 dump 尾部 → stop）
   ├─ E2E_SERIAL 全局串行锁（每场景拉真实进程，并行必不稳；速度不敏感）
+  ├─ rig.rs（K/L/M 组共用夹具：run() 把「必须 teardown」收敛到一处）
   └─ Fake IM 模拟器（fake_im.rs）
        ├─ 通用人格：递增 message_id / 查询应答 / Bearer 语义
        ├─ 平台人格面具：set_persona_app_name（NapCat/Lagrange/...）
@@ -22,7 +28,7 @@
        └─ 断言面：ImRecord 留档所有 action 调用（文本/群号可过滤）
 ```
 
-## 二、场景矩阵（25 个，crates/nyanyabot/tests/e2e_full/）
+## 二、场景矩阵（28 个，crates/nyanyabot/tests/e2e_full/）
 
 | 场景 | 文件 | 验证什么 |
 |---|---|---|
@@ -56,7 +62,10 @@ Satori 未知事件兜底 | scenario_protocols.rs | meta_event/unknown 不丢弃
 10KB 长消息 | scenario_edge.rs | 100 段数组混合（at/text/reply）→ content 提取不截断 |
 冷启动竞态 | scenario_edge.rs | 端口半就绪即连即发（call_with_bot 2s 窗口兜底） |
 real_seq 去重 | scenario_edge.rs | 同 seq 推两次只处理一次 |
-stats 递增 | scenario_edge.rs | full_stat 两次 recv_count 严格递增 |
+stats 递增 | scenario_edge.rs | full_stat 两次 recv_count 严格递增
+**命令表情端到端** | scenario_reactions.rs | 宿主真的对 IM 发了 `set_msg_emoji_like`：start/end 各一次且 start 早于 end；重复上报 effective 不重复发 start；无进度上报时宿主收尾补发一次（两条路径时序可区分）；`start_enabled=false` 只发 end；未配置命令与非命令消息零发送；事件不带 `message_id` 时退用 `real_seq`（实测表情记录里出现 `message_id=778001`）；`enabled=false`（默认）零发送但命令照常执行
+**get_capabilities 内建动作** | scenario_host_api.rs | 插件 `call_onebot("get_capabilities")` 拿到已注册适配器能力列表（protocol=onebot + group/private/reaction/native_api/cq_code）；**IM 侧看不到该 action**（宿主路由前拦截，非转发）；两次调用结果完全一致
+**native: 逃生门** | scenario_host_api.rs | 与 OneBot 语义口径**成对对比**：`native:satori.message.create` → IM 收到 `v1/message.create`（只在第一个点号切分）且 body 原样（未识别键存活）；同动作走语义口径 → 收到翻译产物 `v1/message.get` 且 body 被重建（键被丢、数字字符串化）；OneBot 语义里不存在的 `e2e.native.probe` 只有逃生门能直达（语义口径得 1404 且不出网）；双协议宿主下列出 2 个适配器、features 各表其主 |
 
 ## 三、e2eprobe 插件（crates/nyanyabot-plugin-e2eprobe/）
 
@@ -71,7 +80,13 @@ stats 递增 | scenario_edge.rs | full_stat 两次 recv_count 严格递增 |
 
 为功能全覆盖需求（45 功能点）打造，与 e2eprobe 互补：
 - **命令面**：full_priv（私聊）/ full_dep（call_dependency 跨插件）/
-  full_cfg（配置回显）/ full_die（崩溃注入）/ full_stat（get_stats）
+  full_cfg（配置回显）/ full_die（崩溃注入）/ full_stat（get_stats）/
+  **full_react**（连报两次 `report_command_effective`，参数 `silent` 则完全不报，
+  用来分别驱动宿主的「进度上报」与「收尾补发」两条表情路径）/
+  **full_cap**（调 `get_capabilities` 并原样回显应答 JSON）/
+  **full_native `<action> <self_id> <params-json>`**（把任意 action 连同 self_id
+  透传给 `call_onebot` 并回显应答——逃生门与语义口径的成对对比靠它，
+  不必为每个对比再加一条命令）
 - **事件面（exact 选择器 × 5）**：`evf.msg.group` / `evf.msg.private` /
   `evf.metalifecycle` / `notice.notify` / `message_sent`——
   每个订阅是 selector 语义的活文档
@@ -103,6 +118,34 @@ stats 递增 | scenario_edge.rs | full_stat 两次 recv_count 严格递增 |
 10. **message_sent 的 full key 无 message_type 后缀**（就是
     `message_sent`）；**notice 的 full key 只两段**：notice_type 参与、
     sub_type 不参与（`notice.notify` 而非 `notice.notify.poke`）。
+11. **命令表情有两条宿主触发路径，用「相对回显的时序」区分**：插件调
+    `report_command_effective(trace_id)` → `maybe_send_start` **立刻**发 start
+    （早于 handler 自己的回显）；插件不报进度、只在末尾 `handled=true` →
+    `finish_reactions` 在 handle 返回**之后**补发 start（晚于回显）。
+    `claim_start_send` 用乐观占位保证同一 trace 只发一次，且 `finish_reactions`
+    靠 `take()` 摘走上下文、天然幂等。**表情静默不发的常见原因是 message_id 无效**：
+    `extract_message_id` 优先取 `message_id`，为 0/空则退 `real_seq`，两者都缺
+    就直接跳过（宿主只 warn，不报错）——场景造事件时必须带非零 `message_id`。
+12. **`get_capabilities` 与 `native:` 都在 `ProtocolRegistry::call` 里、进入任何
+    传输路由之前拦截**（`protocol/mod.rs`）。所以黑盒判据是双向的：插件拿得到
+    应答，同时 IM 侧**绝不能**出现 `get_capabilities` 这个 action（出现了就说明
+    拦截点被挪到了路由之后）。做成「动作」而不是新 RPC 的代价是零——插件不用
+    改 proto 就能查到协议能力。
+13. **`native:<proto>.<action>` 只在第一个 `.` 切分**，因为 Satori 的 action 自带
+    点号命名空间（`native:satori.message.create` → 协议 `satori` + 动作
+    `message.create`）。协议名不可识别时 `parse_native_action` 返回 `None`，请求会
+    **静默降级**成普通 action 路由到别的适配器——所以断言必须验「IM 收到的 action
+    名字」而不只是「调用成功」。Satori 原生口 = 原样 `POST /v1/<action>`：
+    params 逐字节透传（未识别键存活、数字不被字符串化），返回值也不经
+    `shape_onebot_data` 造型；语义口径则会重命名方法并**逐字段重建** body
+    （未识别键被丢、id 统一字符串化）——这是成对对比能成立的根因。
+14. **多协议宿主里 `self_id` 必须分叉**（本项目用 OneBot 10001 / Satori 10002）：
+    `resolve(0)` 在「两个适配器都持有 bot」时直接报 `multiple protocols`，
+    而 `resolve_kind(_, 0)` 不受限。所以逃生门口径用 `self_id=0`，语义口径必须
+    显式带目标协议的 self_id。另外宿主起机阶段探针的 `configure()` 回显会走
+    `resolve(0)`，**落到哪个适配器取决于当时谁先 identified**——实测它会经
+    `message.create` 落到 Satori（内容 `fullreconf|{}`），所以按 action 名断言
+    原生调用时必须再按 params 子串甄别，否则会挑到这条无关记录（M 组首跑就是这么红的）。
 
 ## 五、测试体系抓出的宿主/Connect 缺陷（已修复）
 
@@ -121,6 +164,59 @@ identified 晚于 hello 竞态 | 握手瞬间 hello 赶不上异步 identified �
    Connect 仓库，旧二进制会**静默跑旧逻辑**（排查日志修复不生效时踩过）。
 3. 中转仓（/tmp/nnbc_push）推送 Connect 前 `diff -rq` 核对 src/ 与 tests/。
 4. 串行锁下的失败定位：`cargo test --test e2e_full scenario_xxx` 单跑。
+5. **新场景一律走 `rig::run(...)`，不要自己 spawn**：`Drop::drop` 必须同步，没法
+   在里面 `await` 关链路/收进程，所以 RAII 兜底不成立。`rig::run` 把 body 抽取
+   模式固化成结构——进程句柄只存在于私有 `Guard`，场景体拿到的是可克隆的 `Rig`
+   视图（只有链路 + 观测句柄），body 里随便 `?` 早退都照样回收宿主。
+   写法照抄（`rig.rs` 的 `run()` 是入口，三段式在 `run()` 末尾；宿主 spawn 与
+   `process_group(0)` 在 `drive_up()` 里。**这里刻意不写行号**——代码一改行号就漂，
+   认符号名）：
+
+   ```rust
+   pub async fn my_scenario() -> anyhow::Result<()> {
+       let ws_port = crate::alloc_port();
+       let cfg = rig::host_config(ws_port, crate::alloc_port(), controls, None);
+       rig::run("tag", ws_port, cfg, rig::E2EFULL_BINS, body_mine).await
+   }
+   async fn body_mine(rig: rig::Rig) -> anyhow::Result<()> { /* 这里随便用 ? */ }
+   ```
+
+   `run` 内部是 `let result = body(rig).await;` → 无条件 `guard.teardown()` → `result`；
+   `teardown` 做四件事：关链路 → `kill -9 -<pgid>`（宿主+插件一锅端）→ 补杀已登记的
+   直接子进程 → reap 宿主。`drive_up` 半途失败也会先 `kill_group` 再抛错，不留孤儿。
+   2026-12 实测（K/L/M 三组，`Rig` 版）：单场景跑完 `ps` 孤儿数**净增 0**，
+   且按沙盒目录归因 `lsof +D <sandbox> -a -d cwd` → 存活进程 0。
+   同一套组杀后来也提进了共用的 `ManagedProc`（见 §六.9），**28 个场景全覆盖**。
+6. **`scenario_` 前缀是机检口径，不是风格**：`ci-test.sh` 第 3 层用
+   `--skip scenario_` 排除黑盒场景、只在 3.5 层跑，且场景数由
+   `grep -c '^async fn scenario_'` 现场算。因此①测试入口必须以 `scenario_` 开头
+   ②**helper 绝不能**以 `scenario_` 开头（`scenario_lifecycle.rs` 的
+   `scenario_reversews_pump`、`scenario_reversews.rs` 的 `scenario_body` 已经害
+   人误判过「有场景没登记」）。新 helper 用 `drive_*` / `body_*` 命名。
+7. **新建 .rs 必须立刻 `mod` 声明**：没进 mod 的文件一行都不编译、`cargo test`
+   统计里也看不见，写多少都是零。每次新建文件跑
+   `python3 scripts/check-orphan-rs.py crates/nyanyabot`（已接进 ci-test.sh 第 0 层）。
+8. **「存在」用 `eventually`，「不存在」只能给静默窗**：`SETTLE=1.5s` 只允许出现在
+   已经等到确定性屏障（该到的都到了）之后的反向断言里。先例：`scenario_edge.rs`
+   的 `dedup_body`。别拿它当等待用。
+9. **插件子进程泄漏（已闭环）**：`ManagedProc::stop()` 原先只 `child.kill()`，
+   不收宿主名下的插件。根因由 pgid 数据钉死：**1801 个孤儿插件只占 30 个 pgid，
+   最大一组 105 个** —— 插件继承的是整轮 `cargo test` 的进程组（宿主没有为它们
+   新建组），所以只杀宿主就会让插件 reparent 到 launchd 永久驻留；机器实测存量
+   **1801 个 / 约 5GB RSS**，而宿主只有 24 个——**只看宿主会以为一切正常**，
+   每跑一遍全套再漏约 900MB。
+   修法（`main.rs` 的 `ManagedProc`，一处覆盖全部 28 个场景）：`spawn` 加
+   `.process_group(0)` 让受管进程自成一组，`stop()` 改成 `kill -9 -<pgid>` 组杀，
+   并在杀之前趁宿主还活着用 `child_pids(pid)` 登记直接子进程、组杀后补杀一遍
+   （防未来某版宿主自己 setsid 逃出组杀）。`rig.rs` 的 `Guard::teardown()` 复用
+   同一套 `kill_group`/`kill_one`/`child_pids`，两处不各自演化。
+   实测：全套 28 场景跑完孤儿数 **1825 → 1825，净增 0**；单场景（含会崩溃拉活
+   插件的 `plugin_ecosystem`）同样净增 0。
+   **判据警告**：查残留必须用
+   `ps -Ao pid,ppid,comm | awk '$2==1 && $3 ~ /nyanyabot/' | wc -l`（跑前/跑后对比）。
+   **别用 `grep target/debug/nyanyabot`**——插件的 argv[0] 是相对路径
+   `plugins/nyanyabot-plugin-*`，那种 grep 结构性地扫不到插件，本仓库就因此
+   误报过一次「零残留」。历史积累的 1801 个存量需单独授权批量清理（不在测试内做）。
 
 ## 七、运行与 CI 接入（已闭环）
 
@@ -136,8 +232,9 @@ zsh -l -c 'cargo test -p nyanyabot --test e2e_full scenario_connect'
 - PG 落库场景读 `NYANYABOT_TEST_DATABASE_URI`（CI workflow 已注入）
 - 已接入 `scripts/ci-test.sh` 3.5 层（宿主单测 3 与 Connect 4 之间）：
   预热构建 5 个二进制（宿主+4 插件，场景内冷编译会阻塞 runtime 吃光预算）；
-  `--test-threads=1` 串行（并发拉 25 份进程，2 核 runner 资源耗尽）；
-  Connect 缺失时 `--skip` 两个依赖 Connect 二进制的场景，其余 23 个照常跑
+  `--test-threads=1` 串行（并发拉等量于场景数的进程，2 核 runner 资源耗尽）；
+  Connect 缺失时 `--skip` 两个依赖 Connect 二进制的场景，其余照常跑
+  （计数由脚本现场算，别在文档里补数字）
 
 ## 八、相关文档
 

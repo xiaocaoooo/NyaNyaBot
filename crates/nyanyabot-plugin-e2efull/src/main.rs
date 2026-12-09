@@ -105,6 +105,30 @@ fn plugin_descriptor() -> Descriptor {
                 match_raw: false,
                 handler: "HandleStat".into(),
             },
+            CommandListener {
+                name: "full_react".into(),
+                id: "cmd.full.react".into(),
+                description: "命令表情生命周期探针（连报两次 effective，验证 start 不重复）".into(),
+                pattern: r"^full_react(?:\s+(\S+))?$".into(),
+                match_raw: false,
+                handler: "HandleReact".into(),
+            },
+            CommandListener {
+                name: "full_cap".into(),
+                id: "cmd.full.cap".into(),
+                description: "get_capabilities 内建动作探针".into(),
+                pattern: r"^full_cap$".into(),
+                match_raw: false,
+                handler: "HandleCap".into(),
+            },
+            CommandListener {
+                name: "full_native".into(),
+                id: "cmd.full.native".into(),
+                description: "native:<proto>.<action> 逃生门探针".into(),
+                pattern: r"^full_native\s+(\S+)\s+(\S+)\s+(.+)$".into(),
+                match_raw: false,
+                handler: "HandleNative".into(),
+            },
         ],
         events: vec![
             EventListener {
@@ -221,6 +245,9 @@ impl Plugin for E2eFullPlugin {
             "cmd.full.dep" => self.h_dep(event_raw, trace_id).await,
             "cmd.full.cfg" => self.h_cfg(event_raw, trace_id).await,
             "cmd.full.stat" => self.h_stat(event_raw, trace_id).await,
+            "cmd.full.react" => self.h_react(event_raw, _match_data, trace_id).await,
+            "cmd.full.cap" => self.h_cap(event_raw, trace_id).await,
+            "cmd.full.native" => self.h_native(event_raw, _match_data, trace_id).await,
             "cmd.full.die" => {
                 // 崩溃注入：spawn 一个 panic 的任务让进程死（宿主应拉活）
                 tokio::spawn(async {
@@ -352,6 +379,100 @@ impl E2eFullPlugin {
         let stat = host.get_stats().await;
         self.reply(&event_raw, format!("full|stat|{stat:?}"), trace_id)
             .await;
+        Ok(HandleResult { handled: true })
+    }
+
+    /// 命令表情生命周期探针。
+    ///
+    /// `mode` 取 `report`（默认）或 `silent`：
+    /// - `report`：连报两次 `effective` 进度。宿主 `claim_start_send` 必须让
+    ///   start 表情只发一次，且命令结束时 `finish_reactions` 不得补发第二次。
+    /// - `silent`：完全不报进度，只靠 `handled=true` 收尾——start 表情应由宿主
+    ///   在结束时补发一次（覆盖「插件只在末尾置 handled」这条宿主侧路径）。
+    async fn h_react(
+        &self,
+        event_raw: Value,
+        match_data: Option<CommandMatch>,
+        trace_id: &str,
+    ) -> Result<HandleResult, StructuredError> {
+        let mode = match_data
+            .as_ref()
+            .and_then(|m| m.groups.first())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("report")
+            .to_string();
+        if mode != "silent"
+            && let Some(mut host) = self.host().await
+        {
+            // 重复上报是刻意的：断言宿主对同一 trace_id 的 start 表情去重
+            let _ = host.report_command_effective(trace_id).await;
+            let _ = host.report_command_effective(trace_id).await;
+        }
+        self.reply(&event_raw, format!("full|react|{mode}"), trace_id)
+            .await;
+        Ok(HandleResult { handled: true })
+    }
+
+    /// 内建动作 `get_capabilities` 探针：回发宿主应答原文。
+    async fn h_cap(
+        &self,
+        event_raw: Value,
+        trace_id: &str,
+    ) -> Result<HandleResult, StructuredError> {
+        let Some(mut host) = self.host().await else {
+            return Ok(HandleResult::default());
+        };
+        let self_id = event_raw
+            .get("self_id")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let out = match host
+            .call_onebot("get_capabilities", &json!({}), self_id, trace_id)
+            .await
+        {
+            Ok(v) => format!(
+                "full|cap|ok|{}",
+                serde_json::to_string(&v).unwrap_or_default()
+            ),
+            Err(err) => format!("full|cap|err|{err:?}"),
+        };
+        self.reply(&event_raw, out, trace_id).await;
+        Ok(HandleResult { handled: true })
+    }
+
+    /// `native:<proto>.<action>` 逃生门探针。
+    ///
+    /// 参数：`<action> <self_id> <params-json>`。测试用同一 handler 分别发
+    /// 逃生门口径（`native:satori.x`）与 OneBot 语义口径（`x`），对比 IM 侧
+    /// 记录到的 action 名与 body 是否被翻译层改写。
+    async fn h_native(
+        &self,
+        event_raw: Value,
+        match_data: Option<CommandMatch>,
+        trace_id: &str,
+    ) -> Result<HandleResult, StructuredError> {
+        let Some(mut host) = self.host().await else {
+            return Ok(HandleResult::default());
+        };
+        let groups = match_data.map(|m| m.groups).unwrap_or_default();
+        let action = groups.first().cloned().unwrap_or_default();
+        let self_id: i64 = groups
+            .get(1)
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        let params: Value = groups
+            .get(2)
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_else(|| json!({}));
+        let out = match host.call_onebot(&action, &params, self_id, trace_id).await {
+            Ok(v) => format!(
+                "full|native|ok|{action}|{}",
+                serde_json::to_string(&v).unwrap_or_default()
+            ),
+            Err(err) => format!("full|native|err|{action}|{err:?}"),
+        };
+        self.reply(&event_raw, out, trace_id).await;
         Ok(HandleResult { handled: true })
     }
 

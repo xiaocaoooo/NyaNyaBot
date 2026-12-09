@@ -339,4 +339,203 @@ mod tests {
             .expect_err("must fail when not connected");
         assert!(err.to_string().contains("not connected"), "{err}");
     }
+
+    fn transport() -> ForwardWs {
+        ForwardWs::new(&ForwardWSConfig {
+            url: "ws://127.0.0.1:6700".into(),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn unsupported_action_is_intercepted_before_the_connection_check() {
+        // 这是本文件最重要的一条分支：provider 已知且该动作不被支持时，
+        // 必须在**查连接之前**就返回业务失败（Ok + 1404），
+        // 而不是把请求丢进 socket 让平台端回一个五花八门的错误。
+        // 「未连接」与「该平台不支持」必须是两种可区分的结果。
+        let t = transport();
+        let provider = nyanyabot_connect::platform::ImProvider::PicoOnebot;
+        let quirks = nyanyabot_connect::platform::ProviderQuirks::of(&provider);
+        // 用能力表本身挑一个它确实不支持的动作：
+        // 本测试要验的是 forwardws 的**拦截管线**（retcode/status/msg/时机），
+        // 能力表内容本身由 Connect 侧的 provider 模块负责。
+        let blocked = [
+            "set_group_admin",
+            "poke",
+            "set_essence_msg",
+            "del_group_note",
+            "set_group_card",
+            "set_group_name",
+        ]
+        .into_iter()
+        .find(|a| !quirks.supports(a))
+        .expect("PicoOnebot 至少要有一个被拦的动作，否则这条测试该改写");
+
+        *t.provider.lock().expect("provider mutex") = Some(provider);
+
+        // 注意：此时链路是断的（tx 为 None），若拦截失效就会走到 `not connected`
+        let resp = t
+            .call(0, blocked, Value::Null)
+            .await
+            .expect("拦截路径必须返回 Ok，不能是传输错误");
+        assert_eq!(resp.status, "failed");
+        assert_eq!(
+            resp.retcode,
+            crate::protocol::UNSUPPORTED_ACTION_RETCODE,
+            "必须用统一的 1404，插件侧才能跨协议一致判断"
+        );
+        assert!(
+            resp.msg.contains(blocked) && resp.msg.contains("is not supported by"),
+            "msg 要点明动作与平台，实际：{}",
+            resp.msg
+        );
+        // 拦截路径不得留下在途条目
+        assert!(
+            t.pending.lock().expect("pending mutex").is_empty(),
+            "被拦下的请求不该进在途表"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_provider_is_not_intercepted() {
+        // provider 未探测出来时**宁放行不错杀**：必须落到连接检查，
+        // 报传输错误而不是 1404，否则一个探测失败会让所有 action 假装不被支持。
+        let t = transport();
+        assert!(
+            t.provider.lock().expect("provider mutex").is_none(),
+            "新构造的传输不该有 provider"
+        );
+        let err = t
+            .call(0, "set_group_admin", Value::Null)
+            .await
+            .expect_err("provider 未知时不该拦截");
+        assert!(
+            err.to_string().contains("not connected"),
+            "应落到连接检查，实际：{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn supported_action_still_reaches_the_connection_check() {
+        // 反向半边：provider 已知且动作被支持 → 拦截不生效，继续往下走。
+        let t = transport();
+        let provider = nyanyabot_connect::platform::ImProvider::NapCat;
+        // ImProvider 不是 Copy，先算能力表再把它移交进 mutex
+        let quirks = nyanyabot_connect::platform::ProviderQuirks::of(&provider);
+        *t.provider.lock().expect("provider mutex") = Some(provider);
+        let allowed = ["send_group_msg", "get_login_info", "get_group_list"]
+            .into_iter()
+            .find(|a| quirks.supports(a))
+            .expect("NapCat 至少要支持一个常用动作");
+
+        let err = t
+            .call(0, allowed, Value::Null)
+            .await
+            .expect_err("断链时该报传输错误，而不是被拦截成 1404");
+        assert!(
+            err.to_string().contains("not connected"),
+            "action={allowed} 实际：{err}"
+        );
+    }
+
+    #[test]
+    fn bot_ids_reflects_the_detected_self_id() {
+        let t = transport();
+        assert!(t.bot_ids().is_empty(), "未识别前必须是空表");
+
+        // bot_ids 靠 `Option<i64>::into_iter().collect()` 适配 trait 的 Vec 返回
+        *t.self_id.lock().expect("self_id mutex") = Some(10001);
+        assert_eq!(t.bot_ids(), vec![10001], "识别后必须恰好一个 id");
+
+        // 重新连接后拿到新身份要能覆盖，而不是累积
+        *t.self_id.lock().expect("self_id mutex") = Some(20002);
+        assert_eq!(t.bot_ids(), vec![20002]);
+
+        // 掉线清理：身份未知时回到空表（不能让上层继续往旧 id 上发）
+        *t.self_id.lock().expect("self_id mutex") = None;
+        assert!(t.bot_ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn clear_link_fails_in_flight_callers_immediately() {
+        // 回归向：断线时必须**丢弃**在途等待者，让它们通过「通道被关闭」立刻失败，
+        // 而不是干等满 30 秒的 call_timeout。这也保证不会重放请求
+        // （重放 send_group_msg 会重复发消息）。
+        let t = transport();
+        let (tx_wait, rx_wait) = oneshot::channel::<ApiResponse>();
+        t.pending
+            .lock()
+            .expect("pending mutex")
+            .insert("echo-1".to_string(), tx_wait);
+
+        t.clear_link();
+
+        assert!(
+            t.pending.lock().expect("pending mutex").is_empty(),
+            "clear_link 必须清空在途表"
+        );
+        assert!(t.tx.lock().expect("tx mutex").is_none(), "出站通道要置空");
+        // 接收端立刻变成 Err(canceled)：这就是调用方会得到
+        // 「reply channel canceled」而不是超时的原因
+        tokio::time::timeout(Duration::from_secs(1), rx_wait)
+            .await
+            .expect("不该等满 30 秒超时")
+            .expect_err("Sender 被丢弃后接收端必须是 Err");
+    }
+
+    #[test]
+    fn clear_link_is_idempotent_and_safe_before_first_connect() {
+        let t = transport();
+        // 从未连接过时 clear_link 也要能安全调用（重连循环里会反复走到）
+        t.clear_link();
+        t.clear_link();
+        assert!(t.tx.lock().expect("tx mutex").is_none());
+        assert!(t.pending.lock().expect("pending mutex").is_empty());
+        assert!(t.bot_ids().is_empty(), "clear_link 不该顺手清掉 bot 身份");
+    }
+
+    #[tokio::test]
+    async fn fetch_login_info_without_connection_leaves_identity_unset() {
+        // 探测失败必须静默（不 panic、不写脏身份），否则一次握手失败会把
+        // self_id 写成 0，之后所有出站都会指向一个不存在的 bot。
+        let t = transport();
+        t.fetch_login_info().await;
+        assert!(t.bot_ids().is_empty(), "未连接时不该写入任何 self_id");
+        assert!(t.tx.lock().expect("tx mutex").is_none());
+    }
+
+    #[test]
+    fn echo_ids_are_unique_and_well_formed() {
+        // echo 是在途表的键：碰撞会让两个调用互相偷回复。
+        // 已有测试只比了一对，这里跑 2000 个并锁死形状 `{ts:x}-{n:x}`。
+        let mut seen = std::collections::HashSet::new();
+        let mut last_ts: Option<u128> = None;
+        for _ in 0..2000 {
+            let id = uuid();
+            assert!(seen.insert(id.clone()), "echo 碰撞：{id}");
+            let parts: Vec<&str> = id.split('-').collect();
+            assert_eq!(parts.len(), 2, "形状应是 <hex>-<hex>，实际：{id}");
+            for (label, seg) in [("时间戳", parts[0]), ("自增", parts[1])] {
+                assert!(
+                    seg.chars().all(|c| c.is_ascii_hexdigit()),
+                    "{label}段必须是小写十六进制：{id}"
+                );
+                assert!(!seg.is_empty(), "{label}段不该为空：{id}");
+            }
+            // 同一线程内时间戳段单调不减；同纳秒内靠自增段区分（上面已验唯一性）
+            let ts = u128::from_str_radix(parts[0], 16).expect("十六进制时间戳");
+            assert!(
+                last_ts.is_none_or(|prev| ts >= prev),
+                "时间戳段不得倒退，前={last_ts:?} 现={ts}（id={id}）"
+            );
+            last_ts = Some(ts);
+        }
+    }
+
+    #[test]
+    fn call_timeout_default_is_thirty_seconds() {
+        // 与 call_timeout_secs 的默认值保持一致；改这里要同时改配置文档。
+        let t = transport();
+        assert_eq!(t.call_timeout, Duration::from_secs(30));
+    }
 }

@@ -24,9 +24,11 @@
 
 mod fake_im;
 mod host;
+mod rig;
 mod scenario_connect;
 mod scenario_edge;
 mod scenario_events;
+mod scenario_host_api;
 mod scenario_lifecycle;
 mod scenario_messages;
 mod scenario_persist;
@@ -34,6 +36,7 @@ mod scenario_personas;
 mod scenario_platform_ops;
 mod scenario_plugin_ecosystem;
 mod scenario_protocols;
+mod scenario_reactions;
 mod scenario_reversews;
 mod scenario_transports;
 mod scenario_webui_api;
@@ -54,6 +57,7 @@ where
 }
 
 use std::net::{TcpListener as StdTcpListener, TcpStream};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -178,7 +182,13 @@ impl ManagedProc {
         let mut cmd = Command::new(bin);
         cmd.args(args)
             .stdout(Stdio::from(out))
-            .stderr(Stdio::from(err));
+            .stderr(Stdio::from(err))
+            // 每个受管进程自成一个进程组：`stop()` 才能用 `kill -9 -<pgid>`
+            // 把它**拉起的子进程**（宿主的插件们）一起收掉。
+            // 不加这行的后果（实测）：插件继承整轮 cargo test 的进程组，
+            // `child.kill()` 只杀宿主，插件被 reparent 到 launchd 永久驻留——
+            // 机器上积累过 1801 个孤儿插件 / 约 5GB RSS，跑一遍全套漏约 900MB。
+            .process_group(0);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -209,10 +219,22 @@ impl ManagedProc {
     }
 
     /// 温和停止（SIGTERM → 等待 → kill），测试结束时统一调用。
+    ///
+    /// 实际做的是**组杀**：`spawn` 给了子进程独立进程组，这里 `kill -9 -<pgid>`
+    /// 一次带走「该进程 + 它拉起的全部后代」，宿主的插件不会再变成孤儿驻留。
+    /// 再补杀一遍「宿主存活期间登记到的直接子进程」，防未来某版宿主自己 setsid
+    /// 逃出组杀。
     pub async fn stop(&mut self) -> Result<()> {
         let Some(mut child) = self.child.take() else {
             return Ok(());
         };
+        let pid = child.id();
+        // 必须趁它还没死的时候采，否则 ppid 已变 1、无法归因
+        let kids = child_pids(pid);
+        kill_group(pid);
+        for k in kids {
+            kill_one(k);
+        }
         let _ = child.kill();
         let _ = child.wait();
         Ok(())
@@ -225,6 +247,42 @@ impl ManagedProc {
         eprintln!("===== [{}] stderr 尾部 =====", self.name);
         dump_lines(&self.stderr_path, lines);
     }
+}
+
+/// 杀整个进程组（`/bin/kill` 的负数 pid＝进程组）。组已空时 ESRCH，忽略即可。
+/// 走外部命令而不是引 `libc` 依赖：测试夹具不值得为一次 kill 加编译依赖。
+pub fn kill_group(pgid: u32) {
+    let _ = Command::new("/bin/kill")
+        .args(["-9", &format!("-{pgid}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// 杀单个进程（组杀的兜底补充）。已退出时报 ESRCH，忽略。
+pub fn kill_one(pid: u32) {
+    let _ = Command::new("/bin/kill")
+        .args(["-9", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// 列出某父进程当前的直接子进程 pid（只读 `ps`）。
+/// 只能在父进程**还活着**时调用，否则它们已被 reparent 到 launchd、无法归因。
+pub fn child_pids(parent: u32) -> Vec<u32> {
+    let Ok(out) = Command::new("ps").args(["-Ao", "pid=,ppid="]).output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut it = line.split_whitespace();
+            let pid = it.next()?.parse::<u32>().ok()?;
+            let ppid = it.next()?.parse::<u32>().ok()?;
+            (ppid == parent).then_some(pid)
+        })
+        .collect()
 }
 
 fn dump_lines(path: &Path, want: usize) {
@@ -548,5 +606,34 @@ async fn scenario_stats_increment() {
     if let Err(e) = serial(scenario_edge::stats_increment()).await {
         eprintln!("\n[scenario_stats_increment] 失败：{e:#}");
         panic!("stats 递增场景失败：{e:#}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// K/L/M 组：命令表情、内建动作 get_capabilities、native: 逃生门
+// （三个零覆盖缺口的补齐，夹具见 rig.rs）
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_command_reactions() {
+    if let Err(e) = serial(scenario_reactions::command_reactions()).await {
+        eprintln!("\n[scenario_command_reactions] 失败：{e:#}");
+        panic!("命令表情端到端场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_get_capabilities() {
+    if let Err(e) = serial(scenario_host_api::get_capabilities()).await {
+        eprintln!("\n[scenario_get_capabilities] 失败：{e:#}");
+        panic!("get_capabilities 内建动作场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_native_escape() {
+    if let Err(e) = serial(scenario_host_api::native_escape()).await {
+        eprintln!("\n[scenario_native_escape] 失败：{e:#}");
+        panic!("native: 逃生门场景失败：{e:#}");
     }
 }

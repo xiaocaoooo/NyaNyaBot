@@ -203,4 +203,266 @@ mod tests {
                 .is_err()
         );
     }
+
+    /// 假传输：记录收到的调用，并回一段固定 data。
+    struct FakeTransport {
+        kind: crate::onebot::transport::TransportKind,
+        ids: Vec<i64>,
+        log: Arc<std::sync::Mutex<Vec<(i64, String, Value)>>>,
+        reply: Value,
+    }
+
+    impl FakeTransport {
+        fn new(
+            kind: crate::onebot::transport::TransportKind,
+            ids: Vec<i64>,
+            reply: Value,
+            log: Arc<std::sync::Mutex<Vec<(i64, String, Value)>>>,
+        ) -> Self {
+            Self {
+                kind,
+                ids,
+                log,
+                reply,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl crate::onebot::transport::OneBotTransport for FakeTransport {
+        fn kind(&self) -> crate::onebot::transport::TransportKind {
+            self.kind
+        }
+        fn bot_ids(&self) -> Vec<i64> {
+            self.ids.clone()
+        }
+        async fn call(&self, self_id: i64, action: &str, params: Value) -> Result<ApiResponse> {
+            self.log
+                .lock()
+                .expect("fake log")
+                .push((self_id, action.to_string(), params));
+            Ok(ApiResponse {
+                status: "ok".into(),
+                retcode: 0,
+                data: self.reply.clone(),
+                ..Default::default()
+            })
+        }
+    }
+
+    type Log = Arc<std::sync::Mutex<Vec<(i64, String, Value)>>>;
+
+    fn fake(
+        kind: crate::onebot::transport::TransportKind,
+        ids: Vec<i64>,
+        reply: Value,
+        log: Log,
+    ) -> Arc<dyn crate::onebot::transport::OneBotTransport> {
+        Arc::new(FakeTransport::new(kind, ids, reply, log))
+    }
+
+    #[test]
+    fn server_accessor_hands_back_the_same_arc() {
+        // `server()` 返回 &Arc，供 chatlog/WebUI/Dispatcher 复用同一个反向 WS 服务端；
+        // 若有人改成返回克隆出去的新 Arc，这些组件就会各自看着不同的 bot 表。
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = ReverseWsServer::new(Store::new(dir.path()).expect("store"), Stats::new());
+        let a = OneBotAdapter::new(server.clone());
+        assert!(
+            Arc::ptr_eq(a.server(), &server),
+            "server() 必须指向同一个 ReverseWsServer 实例"
+        );
+    }
+
+    #[test]
+    fn bots_and_group_name_are_empty_before_any_connection() {
+        let a = adapter();
+        // bots() 走的是 get_bots().map(..) 这条路，空输入必须映射成空输出而不是 panic
+        assert!(a.bots().is_empty(), "未连接时不该有 bot 视图");
+        assert!(a.group_name(12345).is_none(), "没有群名缓存时返回 None");
+        assert!(a.bot_ids().is_empty());
+    }
+
+    #[test]
+    fn capabilities_declare_the_whole_onebot_surface() {
+        // 已有测试只查了 2 项；这里把 11 项全钉住，并确认没有多声明能力：
+        // capabilities 是插件用来判断「这个协议能不能干 X」的唯一依据，
+        // 少一项会让插件走降级分支，多一项会让插件发出对端不支持的 action。
+        let a = adapter();
+        let caps = a.capabilities();
+        for want in [
+            "group",
+            "private",
+            "temp",
+            "notice",
+            "request",
+            "meta_event",
+            "forward",
+            "reaction",
+            "file_upload",
+            "native_api",
+            "cq_code",
+        ] {
+            assert!(caps.supports(want), "OneBot 应声明支持 {want}");
+        }
+        for nope in ["", "guild", "thread", "GROUP", "unknown_capability"] {
+            assert!(!caps.supports(nope), "不应声明支持 {nope}");
+        }
+    }
+
+    #[tokio::test]
+    async fn call_native_unwraps_only_the_data_field() {
+        // 模块文档的承诺：call_native 与 call 的唯一区别是返回 data 而不是整个 ApiResponse。
+        // 这里用假传输给出可区分的 data，确认没有把 status/retcode 一起漏出去。
+        let log: Log = Default::default();
+        let transports = crate::onebot::transport::OneBotTransports::new(vec![fake(
+            crate::onebot::transport::TransportKind::ForwardWs,
+            vec![7],
+            serde_json::json!({ "group_id": 42, "message_id": 1 }),
+            log.clone(),
+        )]);
+        let a = OneBotAdapter::with_transports(
+            ReverseWsServer::new(
+                Store::new(tempfile::tempdir().expect("tempdir").path()).expect("store"),
+                Stats::new(),
+            ),
+            Arc::new(transports),
+        );
+
+        let data = a
+            .call_native(7, "send_group_msg", serde_json::json!({"text": "hi"}))
+            .await
+            .expect("假传输应成功");
+        assert_eq!(data["group_id"], 42);
+        assert_eq!(data["message_id"], 1);
+        // data 就是 data，不该被再包一层
+        assert!(data.get("status").is_none(), "call_native 不得返回整个信封");
+        assert!(
+            data.get("retcode").is_none(),
+            "call_native 不得返回整个信封"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_ids_and_call_route_through_transports_when_present() {
+        // 有 transports 时 bot_ids()/call() 都必须走 transports，而不是反向 WS 服务端。
+        // 服务端此时是空的，所以只要看到 3/7 就证明路由确实换了分支。
+        let log: Log = Default::default();
+        let transports = crate::onebot::transport::OneBotTransports::new(vec![fake(
+            crate::onebot::transport::TransportKind::ForwardWs,
+            vec![7, 3, 7],
+            serde_json::json!({ "ok": true }),
+            log.clone(),
+        )]);
+        let a = OneBotAdapter::with_transports(
+            ReverseWsServer::new(
+                Store::new(tempfile::tempdir().expect("tempdir").path()).expect("store"),
+                Stats::new(),
+            ),
+            Arc::new(transports),
+        );
+
+        assert_eq!(
+            a.bot_ids(),
+            vec![3, 7],
+            "bot id 需去重升序，且来源是 transports 而非反向 WS"
+        );
+
+        let params = serde_json::json!({ "group_id": 1, "text": "喵" });
+        let resp = a
+            .call(7, "send_group_msg", params.clone())
+            .await
+            .expect("路由到假传输");
+        assert_eq!(resp.status, "ok");
+        assert_eq!(resp.data, serde_json::json!({ "ok": true }));
+
+        let seen = log.lock().expect("log");
+        assert_eq!(seen.len(), 1, "一次 call 只投递一次");
+        assert_eq!(seen[0].0, 7, "self_id 必须原样透传");
+        assert_eq!(seen[0].1, "send_group_msg", "action 必须原样透传");
+        assert_eq!(seen[0].2, params, "params 必须原样透传，不得裁剪字段");
+    }
+
+    #[tokio::test]
+    async fn present_but_empty_transports_do_not_fall_back_to_reverse_ws() {
+        // 语义要钉死：只要 with_transports() 给了集合，就**以集合为准**。
+        // 空集合必须直接报「no transport configured」，而不是悄悄退回反向 WS——
+        // 否则「关掉了所有传输」和「退回旧行为」在日志里长得一模一样。
+        let log: Log = Default::default();
+        let a = OneBotAdapter::with_transports(
+            ReverseWsServer::new(
+                Store::new(tempfile::tempdir().expect("tempdir").path()).expect("store"),
+                Stats::new(),
+            ),
+            Arc::new(crate::onebot::transport::OneBotTransports::new(vec![])),
+        );
+        assert!(a.bot_ids().is_empty());
+        let err = a
+            .call(0, "get_status", serde_json::json!({}))
+            .await
+            .expect_err("空 transports 必须失败");
+        assert!(
+            err.to_string().contains("no transport configured"),
+            "实际：{err}"
+        );
+        assert!(log.lock().expect("log").is_empty());
+    }
+
+    #[tokio::test]
+    async fn multi_transport_routing_prefers_higher_priority_and_requires_self_id() {
+        // 文档说 with_transports 会「按优先级路由」，这里用两条都声称拥有 bot 7 的传输验证：
+        // ForwardWs(priority=1) 必须赢过 HttpApi(priority=2)，与声明顺序无关。
+        let log: Log = Default::default();
+        let transports = crate::onebot::transport::OneBotTransports::new(vec![
+            // 故意把低优先级的放在前面
+            fake(
+                crate::onebot::transport::TransportKind::HttpApi,
+                vec![7],
+                serde_json::json!({ "via": "http_api" }),
+                log.clone(),
+            ),
+            fake(
+                crate::onebot::transport::TransportKind::ForwardWs,
+                vec![7],
+                serde_json::json!({ "via": "forward_ws" }),
+                log.clone(),
+            ),
+        ]);
+        let a = OneBotAdapter::with_transports(
+            ReverseWsServer::new(
+                Store::new(tempfile::tempdir().expect("tempdir").path()).expect("store"),
+                Stats::new(),
+            ),
+            Arc::new(transports),
+        );
+
+        let resp = a
+            .call(7, "get_status", serde_json::json!({}))
+            .await
+            .expect("应有传输接管");
+        assert_eq!(
+            resp.data["via"], "forward_ws",
+            "ForwardWs 优先级高于 HttpApi"
+        );
+
+        // 多传输部署下 self_id=0 无法推断，必须报错而不是随机挑一条
+        let err = a
+            .call(0, "get_status", serde_json::json!({}))
+            .await
+            .expect_err("两条传输时 self_id=0 不可推断");
+        assert!(
+            err.to_string().contains("self_id is required"),
+            "实际：{err}"
+        );
+
+        // 没人声称拥有的 bot 也要明确失败，不能广播给所有传输
+        let err = a
+            .call(999, "get_status", serde_json::json!({}))
+            .await
+            .expect_err("未拥有的 self_id 必须失败");
+        assert!(
+            err.to_string().contains("no transport serves self_id 999"),
+            "实际：{err}"
+        );
+    }
 }
