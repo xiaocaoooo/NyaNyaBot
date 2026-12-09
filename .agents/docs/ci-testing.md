@@ -7,25 +7,63 @@
 ## 一、scripts/ci-test.sh
 
 **位置**：NyaNyaBot 仓库 `scripts/ci-test.sh`（可执行）。
-**定位**：本地 / CI 通用的完整测试入口，四层半门槛（含 3.5 层黑盒 E2E）依次执行，任一失败即退出（`set -euo pipefail`）。
+**定位**：本地 / CI 通用的完整测试入口，五层半门槛（第 0 层静态结构 + 1~4 层，含 3.5 层黑盒 E2E）依次执行，任一失败即退出（`set -euo pipefail`）。
+
+> **本文中的测试数量是「某次实测快照」，会随补测增长而过期。**
+> 已知历史：第 3 层曾写 282、第 3.5 层曾写 19 又写 25、第 4 层曾写 169——三次都过期了。
+> 因此脚本里 e2e 场景数已改为**现场 `grep` 计算**（见下），文档里的数字请以脚本运行日志
+> `[ci-test]` 输出为准；要写死数字就必须同时写清是哪一天、哪个提交。
+> 计数快照：2026-12-09，提交 `0646f6e` 之后（宿主 552 单测 / Connect 447 / e2e 28 场景）。
 
 ```
+[0/4] 孤儿 .rs 检测（scripts/check-orphan-rs.py）      结构门槛
+      找出「存在但未被任何 mod 声明引用」的 .rs —— 这类文件**完全不参与编译**：
+      其中的 #[test] 永不执行、编译器一行都不检查、cargo test 统计里也看不见。
+      本会话已三次踩到（宿主 1892 行 satori 死副本 / Connect downstream/satori_translate.rs
+      200 行 / 新建 e2e 夹具 rig.rs 忘加 `mod rig;`），故立此门槛。
+      已知死文件用 --allow 显式登记（不是默默放过：给它加声明或删文件都要跟着改这里）。
+      按 **crate 根**语义解析：src/lib.rs|main.rs 与 tests/*.rs、tests/*/main.rs、
+      benches/、examples/ 都是独立编译入口——后者每个文件都是 cargo 自动发现的
+      crate 根，**绝不能**当孤儿（初版就是在这里误报过 36 个集成测试）。
 [1/4] cargo fmt --check                          格式门槛
 [2/4] cargo clippy --workspace --all-targets -- -D warnings   零告警门槛
-[3/4] 宿主 cargo test --workspace -- --skip scenario_    282 个测试
-      单元 + 13 个集成测试二进制（tests/*.rs 各成一个 bin，排除 e2e_full 的 25 场景）：
+[3/4] 宿主 cargo test --workspace -- --skip scenario_
+      单元 + 13 个集成测试二进制（tests/*.rs 各成一个 bin，排除 e2e_full 的场景）：
       connect_realnet_e2e / connect_ws_e2e / fake_onebot_e2e /
       onebot_transports_e2e / reverse_ws_e2e / plugin_grpc_subprocess（真子进程）/
       host_smoke / host_service_auth / web_rest_api / web_auth_redirect /
       web_plugins_api / config_access / postgres_logs（连不上自动 skip）
-[3.5/4] 生产环境黑盒 E2E（tests/e2e_full，25 场景串行）
+      另有协议语义与配置语义的隔离集成测试：protocol_semantics /
+      command_reaction_and_template / onebot_wire_shape / config_semantics /
+      json_float_gotcha
+[3.5/4] 生产环境黑盒 E2E（tests/e2e_full，场景数由脚本现场计算，当前 28，串行）
       真实进程全链路：宿主+Connect+4 插件二进制+FakeIM 模拟器。
       预热构建 5 个二进制（场景内冷编译会阻塞 runtime）；--test-threads=1 串行
-      （并发拉 25 份进程，2 核 runner 资源耗尽）；Connect 缺失时 --skip 两个
-      依赖 Connect 二进制的场景（其余 23 个照常跑）。详见 e2e-production.md
-[4/4] Connect cargo test                         169 个测试
-      单元 166 + dual_process_e2e（3个，双真进程握手）
+      （并发拉起等量于场景数的宿主+插件进程，2 核 runner 资源耗尽）；Connect 缺失时
+      --skip 两个依赖 Connect 二进制的场景（其余照常跑）。详见 e2e-production.md
+      计数为 0 时脚本直接 fail：要么测试文件丢失，要么 main.rs 结构变了让计数失效。
+[4/4] Connect cargo test                         单元 + dual_process_e2e（双真进程握手）
+      ⚠ 第 1、2 层**盖不到 Connect**：它不是宿主 workspace 的 member，只是 path 依赖，
+      所以 `--workspace` 的 fmt/clippy 都不含它。Connect 侧门槛必须单独跑：
+        cargo fmt --check
+        cargo clippy --lib --tests -- -D warnings
+      （本会话就是这样才发现并清零了 Connect 的 8 个 clippy error。）
+      另：宿主把 Connect 当 path 依赖 ⇒ Connect 一个未闭合引号会让**宿主**的
+      cargo check 立刻全红。改 Connect 时必须「一个文件一次编辑、写完立刻编译」。
 ```
+
+### Connect「只加测试、没碰生产码」怎么验证
+
+Connect **不是 git 仓库**，没法用 `git diff` 区分「只加了 `#[cfg(test)]`」和
+「顺手改了生产逻辑」。做法是先留一份纯净快照，再用
+`/tmp/verify_connect_prod_untouched.py`（逻辑同款：剥离 `#[cfg(test)]` 属性及其后
+平衡大括号块，只比剩下的生产区）三级判定：
+
+- 严格逐字节一致 —— 完全没动（理想）
+- 仅尾部空白/空行差异 —— 单文件 `rustfmt` 规范 EOF 空行所致，可接受但会显式列出
+- 其余任何差异 —— 视为生产改动，打 unified diff 并非零退出
+
+宿主侧对应 `/tmp/verify_prod_untouched.py`（比对 HEAD）。两条脚本都应在收口时 `EXIT=0`。
 
 ### 本地用法
 
