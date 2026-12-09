@@ -153,6 +153,19 @@ E2E_SKIP=()
 if [[ -z "$CONNECT_DIR" ]]; then
     E2E_SKIP+=(--skip scenario_connect_noise_full_chain --skip scenario_lifecycle_heartbeat_timeout)
 fi
+
+# ---- 残留进程基线（第 3.5 层跑之前采集，跑完比对差值）----
+# 为什么只数 ppid==1：插件的 argv[0] 是相对路径 `plugins/nyanyabot-plugin-*`，
+# 不含 target/debug/，用 `grep target/debug/nyanyabot` 会**结构性扫不到插件**
+# （本仓库曾因此误报过一次「零残留」）。
+# 为什么用差值而不是绝对值：开发机可能积压上千个历史孤儿（实测曾 1835 个 / RSS 4.9GB），
+# 绝对值毫无信号；只有本次运行新增的才说明 teardown 有问题。
+# 历史背景：host.stop() 曾只回收宿主、插件被 reparent 到 launchd，
+# 每跑一次全套滞留约 900MB；已靠 ManagedProc 的 process_group(0)+组杀修复。
+count_orphans() {
+    ps -Ao pid=,ppid=,comm= 2>/dev/null | awk '$2 == 1 && $3 ~ /nyanyabot/' | wc -l | tr -d ' '
+}
+ORPHANS_BEFORE=$(count_orphans)
 set +e
 # --test-threads=1：libtest 并发会同时拉起等量于场景数的宿主+插件进程（即使场景体
 # 有 E2E_SERIAL 串行锁，进程启动本身也并发），2 核 runner 直接资源耗尽。
@@ -169,6 +182,17 @@ E2E_PASSED=$(echo "$E2E_OUTPUT" | grep -E "^test result" | awk -F'[ ;]' '{p+=$4}
 [[ $E2E_FAILED -eq 0 ]] || fail "e2e_full 有 $E2E_FAILED 个场景失败"
 log "e2e_full 全部通过：$E2E_PASSED 个场景"
 PASSED=$((PASSED + E2E_PASSED))
+
+# ---- 残留进程门禁：e2e 场景必须把自己拉起的宿主/插件收干净 ----
+# 判据只看增量，理由见上面基线处的注释。允许 E2E_LEAK_GATE=0 临时关闭
+# （排查用），但默认开启——teardown 泄漏曾经每跑一次全套滞留约 900MB，
+# 不能只靠人自觉。
+ORPHANS_AFTER=$(count_orphans)
+ORPHAN_DELTA=$((ORPHANS_AFTER - ORPHANS_BEFORE))
+log "e2e 残留进程检查：跑前 $ORPHANS_BEFORE → 跑后 $ORPHANS_AFTER（净增 $ORPHAN_DELTA）"
+if [[ $ORPHAN_DELTA -gt 0 && "${E2E_LEAK_GATE:-1}" == "1" ]]; then
+    fail "e2e 泄漏了 $ORPHAN_DELTA 个孤儿进程（ppid==1）。检查 ManagedProc::stop 是否仍走 process_group(0)+组杀；若场景新增了自行 spawn 的进程，必须纳入 Rig/ManagedProc 生命周期。排查可用 scripts/check-orphan-procs.sh"
+fi
 
 # ---------- 第 4 层：Connect 侧测试 ----------
 if [[ -n "$CONNECT_DIR" ]]; then
