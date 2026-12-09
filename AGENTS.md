@@ -55,3 +55,22 @@ cargo xtask stage
   `actions/checkout@v4` defaults to `fetch-depth: 1`, so on PR runs the base ref often can't
   be resolved and the gate exits `2` (= skipped with a log line), not `1`. Until
   `fetch-depth: 0` is set, treat this as a **local/pre-push** guard and keep doing it by hand.
+
+## CI validators: language and a known hole
+
+The repository's own scripts are shell (`scripts/*.sh`). The five **validators** currently
+used by `scripts/ci-test.sh` are Python (`scripts/*.py`, ~680 lines) because they need
+structure-aware parsing that regex-over-lines gets wrong in exactly the way that has already
+burned this project: mod-reachability closure, stripping `#[cfg(test)]` regions before a
+byte-for-byte production diff, brace-balanced function bodies. A regex counter there silently
+undercounted `#[tokio::test(start_paused = true)]`.
+
+- **Known hole (as of this writing)**: `ci-test.sh` guards each validator with
+  `command -v "$PYTHON_BIN"` and otherwise `log "跳过"`. So on a machine without `python3`
+  those gates **disappear while CI stays green**. Treat "CI passed" as "CI passed *with*
+  python3 available".
+- Whether to (a) make a missing interpreter a hard failure, (b) port the validators to Rust
+  (e.g. an `xtask` member or `tests/` integration tests, reusing the existing
+  `--all-targets` gate), or (c) port to shell — **is an open maintainer decision**. Do not
+  add new Python validators before that is settled; if you must add a gate, prefer shell or a
+  Rust test so it cannot silently vanish.
