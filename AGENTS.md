@@ -36,3 +36,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo xtask stage
 ```
+
+## Formatting discipline
+- Do **not** run workspace-level formatting (`cargo fmt`, `cargo fmt --all`). It silently
+  reindents other people's code. Run `rustfmt --edition 2024 <file>` only on files you
+  actually changed, and verify with `--check`.
+- Why a rule and not just a habit: the repository is already fmt-clean, so running
+  workspace-level fmt leaves **no** formatting anomaly — `cargo fmt --check` stays green and
+  cannot tell you anything afterwards. The only detectable signal is the diff itself, which
+  is what `scripts/check-fmt-only-churn.sh` uses: a `.rs` file whose change disappears under
+  `git diff -w --ignore-blank-lines` is formatting-only and gets flagged. It needs a base
+  ref (set `CI_BASE_REF` / `GITHUB_BASE_REF`; without one the gate logs that it skipped
+  rather than pretending to pass). Deliberate mass reformatting must be declared via
+  `FMT_CHURN_OK="<files>"` so it always leaves a record.
+- Known limit: reorder-style rustfmt changes (item reordering) survive `-w` and are not
+  flagged by this check.

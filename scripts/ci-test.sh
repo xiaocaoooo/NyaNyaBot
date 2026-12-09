@@ -101,6 +101,20 @@ if [[ -s "$SCRIPT_DIR/check-bash-multibyte.py" ]]; then
     || fail "shell 脚本里有变量未加花括号且紧跟全角字符的写法：macOS bash 3.2 会把它当成未定义变量并中断脚本。修法：改成带花括号的形式"
 fi
 
+# ---- 第 0 层附加：顺手格式化检测（`cargo fmt` 重排他人代码）----
+# 仓库本身 fmt-clean，所以「跑过 cargo fmt」不留格式异常，无法事后从格式状态分辨；
+# 改用「在 git diff -w 下完全消失的文件」判定纯格式化改动。需要基线引用才能比，
+# 没有基线时**明确跳过并说明**，绝不假装检查通过。
+if [[ -s "$SCRIPT_DIR/check-fmt-only-churn.sh" ]]; then
+  FMT_BASE="${CI_BASE_REF:-${GITHUB_BASE_REF:-}}"
+  if [[ -n "${FMT_BASE}" ]]; then
+    "${SCRIPT_DIR}/check-fmt-only-churn.sh" "${FMT_BASE}" \
+      || fail "存在只有格式化、无实质内容的改动：请恢复这些文件，只对自己认领的文件跑 rustfmt（有意的大范围格式化请用 FMT_CHURN_OK 显式豁免并在提交信息说明）"
+  else
+    log "跳过纯格式化检测（未提供基线引用；PR 场景设 CI_BASE_REF 或 GITHUB_BASE_REF 即生效）"
+  fi
+fi
+
 # ---------- 第 1 层：格式 ----------
 log "── [1/4] cargo fmt --check"
 cd "$HOST_DIR"
