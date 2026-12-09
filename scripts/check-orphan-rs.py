@@ -155,7 +155,12 @@ def main(argv: list[str]) -> int:
         return 2
 
     total_orphans: list[str] = []
+    unchecked: list[Path] = []              # 非 crate 根 ⇒ 根本没做检查，绝不能算通过
     for root in roots:
+        if not (root / "Cargo.toml").is_file():
+            unchecked.append(root)
+            print(f"  跳过 {root}: 其下没有 Cargo.toml，不是 crate 根 ⇒ mod 可达闭包无法建立")
+            continue
         orphans, notes = check_root(root, allow)
         for n in notes:
             print(f"  note: {n}")
@@ -175,6 +180,18 @@ def main(argv: list[str]) -> int:
             "② 若确属废弃代码，请删除；③ 若需临时保留，用 --allow <相对路径> 显式登记并说明原因。"
         )
         return 1
+
+    if unchecked:
+        # 这是本工具原来的假绿缺陷：传 `…/src`（不是 crate 根）时只打一行 note，
+        # 然后照样输出 `VERDICT: OK —— 所有 .rs 文件均在编译单元内`，
+        # 让**一次根本没执行的检查**看起来像通过。空结果必须自己喊出来。
+        print("\nVERDICT: 未检查 —— 以下目标不是 crate 根，孤儿检测**没有执行**：")
+        for r in unchecked:
+            print(f"  - {r}")
+        print("请传 crate 根（其下有 Cargo.toml），例如 `crates/nyanyabot`。")
+        print("在真正检查过之前，本工具不给出 OK。")
+        return 2
+
     print("VERDICT: OK —— 所有 .rs 文件均在编译单元内")
     return 0
 
