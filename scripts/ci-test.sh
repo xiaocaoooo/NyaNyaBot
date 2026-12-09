@@ -108,8 +108,20 @@ fi
 if [[ -s "$SCRIPT_DIR/check-fmt-only-churn.sh" ]]; then
   FMT_BASE="${CI_BASE_REF:-${GITHUB_BASE_REF:-}}"
   if [[ -n "${FMT_BASE}" ]]; then
-    "${SCRIPT_DIR}/check-fmt-only-churn.sh" "${FMT_BASE}" \
-      || fail "存在只有格式化、无实质内容的改动：请恢复这些文件，只对自己认领的文件跑 rustfmt（有意的大范围格式化请用 FMT_CHURN_OK 显式豁免并在提交信息说明）"
+    # 退出码必须区分：1 = 真发现顺手格式化（该 fail）；2 = 基线 ref 解析不了。
+    # 后者在 GitHub 上很常见：actions/checkout@v4 默认 fetch-depth:1 是浅克隆，
+    # PR 的 base ref 未必被抓下来，此时脚本 exit 2。若一律 `|| fail`，
+    # 就会让**每个 PR 都红**且错误信息莫名其妙——那是把门禁变成噪声，比没门禁更糟。
+    set +e
+    "${SCRIPT_DIR}/check-fmt-only-churn.sh" "${FMT_BASE}"
+    FMT_CHURN_STATUS=$?
+    set -e
+    if [[ $FMT_CHURN_STATUS -eq 1 ]]; then
+      fail "存在只有格式化、无实质内容的改动：请恢复这些文件，只对自己认领的文件跑 rustfmt（有意的大范围格式化请用 FMT_CHURN_OK 显式豁免并在提交信息说明）"
+    elif [[ $FMT_CHURN_STATUS -eq 2 ]]; then
+      log "跳过纯格式化检测：基线引用 '${FMT_BASE}' 在当前检出中不可解析（浅克隆常见）。"
+      log "  如需在 CI 生效，请把 actions/checkout 的 fetch-depth 设为 0。"
+    fi
   else
     log "跳过纯格式化检测（未提供基线引用；PR 场景设 CI_BASE_REF 或 GITHUB_BASE_REF 即生效）"
   fi

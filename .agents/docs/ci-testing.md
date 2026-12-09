@@ -47,6 +47,11 @@
         在 `git diff -w --ignore-blank-lines` 下**完全消失**的 .rs 即纯格式化改动。
         **需要基线引用**（`CI_BASE_REF` / `GITHUB_BASE_REF`）；没有时脚本明确 log 跳过，
         不是静默通过。已知盲区：rustfmt 的 item 重排在 `-w` 下仍存在，抓不到。
+        退出码语义（接进 `set -euo pipefail` 的脚本时必须区分，否则门禁会变噪声）：
+        `0` 通过 / `1` 真发现顺手格式化（fail）/ `2` 基线 ref 解析不了（跳过并提示）。
+        ⚠ GitHub 上 `actions/checkout@v4` 默认 `fetch-depth: 1` 是浅克隆，PR 的 base ref
+        常常取不到 ⇒ 该检查会以 `2` 跳过。要让它在 CI 真生效，需把 `fetch-depth` 设为 `0`
+        （本会话没有擅自改 workflow，留给用户决定）。
         有意的大格式化必须用 `FMT_CHURN_OK="<文件>"` 显式豁免 ⇒ 让顺手格式化留下记录。
 [1/4] cargo fmt --check                          格式门槛
 [2/4] cargo clippy --workspace --all-targets -- -D warnings   零告警门槛
