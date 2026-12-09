@@ -29,6 +29,15 @@
 ----
 始终打印统计；**发现可疑项时以 1 退出**（便于将来确实要接门槛时直接复用），
 并逐项给出 `文件::测试名`。判定权在人。
+
+已知盲区（读结果前必看，别把「没报」当成「没问题」）
+--------------------------------------------------
+* **只扫带 `#[test]` / `#[tokio::test]` 注解的函数体**。e2e 的常见结构是「`main.rs` 里一个
+  `#[tokio::test]` 入口 + 真正逻辑在 `scenario_*.rs` 的无注解 `pub async fn` 里」，
+  那种**场景体不会被本脚本扫到**。所以黑盒场景的断言纪律要靠人工回读或 `--list` 覆盖率兜底。
+* 只看测试函数体本身：通过 helper 做的等待与断言看不见（helper 里藏固定 sleep 会漏）。
+* 「仅弱断言」按宏的数量比例判断，`close()` 之后 `assert!(x.is_empty())` 这类**精确后件**
+  会被报出来，属预期——它是给人看的线索，不是判决。
 """
 
 from __future__ import annotations
@@ -40,11 +49,17 @@ import pathlib
 
 BLOCK_SPLIT = re.compile(r"\n(?=[ \t]*#\[tokio::test\b|[ \t]*#\[test\])")
 ATTR = re.compile(r"#\[(?:tokio::)?test\b")
+# 断言的等价形态不止 assert!：e2e 夹具普遍用 anyhow 的 `ensure!(cond, "…")` 表达
+# 「不满足就失败」，语义上就是带错误信息的 assert。初版只认 assert!/expect/unwrap，
+# 会把一个含 25 条 ensure! 的黑盒场景**误报成「零断言」**——误报会冤枉写好测试的人，
+# 比漏报更伤纪律的可信度。（发现自己工具的假阳性，来自拿它跑真实在途代码。）
 ASSERTION = re.compile(
-    r"assert[^\s(]*!\s*\(|\.expect(?:_err)?\s*\(|\.unwrap(?:_err)?\s*\(|panic!\s*\("
+    r"assert[^\s(]*!\s*\(|\.expect(?:_err)?\s*\(|\.unwrap(?:_err)?\s*\("
+    r"|\bpanic!\s*\(|\bunreachable!\s*\(|\bensure!\s*\("
 )
+# 弱谓词同样要覆盖 ensure!：`ensure!(x.is_ok(), "..")` 与 `assert!(x.is_ok())` 一样松。
 WEAK = re.compile(
-    r"assert!\s*\(\s*[^,;]{0,140}?\.\s*"
+    r"(?:assert|ensure)!\s*\(\s*[^,;]{0,140}?\.\s*"
     r"(?:is_object|is_array|is_some|is_ok|is_err|is_empty)\s*\(\s*\)\s*[,)]"
 )
 SLEEP = re.compile(r"(?:tokio::)?time::sleep|thread::sleep")
