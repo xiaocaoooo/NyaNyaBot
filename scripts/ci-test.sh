@@ -244,11 +244,15 @@ if [[ -n "$CONNECT_DIR" ]]; then
     if ! "$CARGO" fmt --check 2>&1; then
         fail "Connect 格式检查未通过：请在 ${CONNECT_DIR} 内运行 cargo fmt"
     fi
-    log "  [4b] Connect cargo clippy --lib --tests（-D warnings）"
-    # 刻意不用 `if ! cmd | tail`：那样判断的是 tail 的状态（恒 0），门禁永远不会红。
+    log "  [4b] Connect cargo clippy --all-targets（-D warnings）"
+    # 用 --all-targets 而非 --lib --tests：后者**漏掉 [[bin]]**，Connect 的 main.rs（286 行）
+    # 就完全不在 lint 范围内。实测 --all-targets 当前 0 error，故收紧到此口径。
+    # （同理 [4c] 的 `cargo test` 不加过滤，已经会跑 bins —— 说明 bin 里的单元测试是可达的，
+    #   「[[bin]] 结构上盖不到」是我记录了两轮的错误排除理由，只是 `--lib` 盖不到而已。）
+    # 刻意不用 `if ! cmd | tail`：那样判断的是 tail 的状态（恒 0），门槛永远不会变红。
     # 本会话已两次被「管道吃掉退出码」坑到，这里显式落盘再取 $?。
     set +e
-    "$CARGO" clippy --lib --tests -- -D warnings >/tmp/ci-connect-clippy.log 2>&1
+    "$CARGO" clippy --all-targets -- -D warnings >/tmp/ci-connect-clippy.log 2>&1
     CC_STATUS=$?
     set -e
     if [[ $CC_STATUS -ne 0 ]]; then
