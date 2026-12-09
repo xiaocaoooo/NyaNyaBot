@@ -136,6 +136,18 @@ def main(argv: list[str]) -> int:
             if "start_paused" in block and WALLCLOCK.search(block):
                 problems.append(f"{tag}  start_paused 与真实时钟混用")
 
+    if scanned == 0:
+        # 被误用时（例如把文件列表当成 <ref> 传进来）`git diff <文件> -- *.rs` 会返回空，
+        # 于是输出「新增 0 / 可疑 0」——**一个看起来完全像通过的结果**。
+        # 空结果必须自己喊出来，不能让人靠肉眼看数字发现用错了。
+        print(
+            "    ⚠ 未发现任何新增测试 —— 这通常意味着**用法错了**（第一个位置参数是 git 基线"
+            f"引用，当前按 '{ref}' 解析），不是「测试很干净」。\n"
+            "      正确用法：python3 scripts/check-test-discipline.py [REF]   # REF 默认 HEAD\n"
+            "      确认确实没有新增测试再忽略本提示。"
+        )
+        return 2
+
     for p in problems:
         print(f"    ⚠ {p}")
     print(
