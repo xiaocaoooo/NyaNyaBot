@@ -35,13 +35,18 @@ import sys
 PATTERN = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)([^\x00-\x7F])")
 
 
-def scan(path: str) -> list[str]:
+def scan(path: str) -> tuple[list[str], str | None]:
+    """返回 (隐患列表, 读取错误)。读取错误**单独返回**，绝不混进隐患列表。
+
+    教训：原来读不了时把「无法读取」当成一条隐患返回，于是我少传参数去扫目录 `.`
+    就会得到 `!!! 发现 1 处 bash 3.2 变量解析隐患` —— **用法错误伪装成代码缺陷**。
+    """
     problems: list[str] = []
     try:
         with open(path, encoding="utf-8") as fh:
             lines = fh.read().split("\n")
-    except (OSError, UnicodeDecodeError) as exc:            # 读不了就说出来，不要静默跳过
-        return [f"{path}: 无法读取（{exc}）"]
+    except (OSError, UnicodeDecodeError) as exc:
+        return [], f"{path}: 无法读取（{exc}）"
 
     for no, line in enumerate(lines, 1):
         stripped = line.strip()
@@ -54,23 +59,42 @@ def scan(path: str) -> list[str]:
             problems.append(
                 f"{path}:{no}: ${var}{nxt}  →  请写成 ${{{var}}}{nxt}"
             )
-    return problems
+    return problems, None
 
 
 def main(argv: list[str]) -> int:
-    targets = argv[1:] or ["."]
-    all_problems: list[str] = []
-    for target in targets:
-        all_problems.extend(scan(target))
+    targets = argv[1:]
+    if not targets:
+        print("用法: python3 scripts/check-bash-multibyte.py FILE...   # 显式传要检查的 .sh 文件")
+        print("     不给参数**不再**退化成扫目录 '.' —— 那会读不了又被计成一条「隐患」。")
+        return 2
 
-    if all_problems:
-        print(f"!!! 发现 {len(all_problems)} 处 bash 3.2 变量解析隐患：")
-        for p in all_problems:
+    problems: list[str] = []
+    unreadable: list[str] = []
+    for target in targets:
+        found, err = scan(target)
+        problems.extend(found)
+        if err:
+            unreadable.append(err)
+
+    if unreadable:
+        print(f"!!! {len(unreadable)} 个目标无法读取（**不计入隐患**，属用法/路径问题）：")
+        for u in unreadable:
+            print("   ", u)
+
+    if problems:
+        print(f"!!! 发现 {len(problems)} 处 bash 3.2 变量解析隐患：")
+        for p in problems:
             print("   ", p)
         print("    修法：变量统一加花括号（${VAR}），或在全角标点前留一个空格。")
         return 1
 
-    print(f"OK: 已检查 {len(targets)} 个 shell 文件，无「变量紧跟多字节字符」写法")
+    if unreadable:
+        # 关键：一个都没读成功时绝不能报 OK —— 空结果必须自己喊出来。
+        print("    ⚠ 没有任何文件被真正检查过 —— **这不是通过**。")
+        return 2
+
+    print(f"OK: 已检查 {len(targets)} 个目标，无「变量紧跟多字节字符」写法")
     return 0
 
 
