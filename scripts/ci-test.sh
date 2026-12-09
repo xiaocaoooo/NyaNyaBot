@@ -221,6 +221,27 @@ fi
 if [[ -n "$CONNECT_DIR" ]]; then
     log "── [4/4] Connect cargo test（单元 + dual_process_e2e）"
     cd "$CONNECT_DIR"
+    # Connect 是宿主的 **path 依赖，但不是宿主 workspace 的 member**，所以宿主第 2 层的
+    # `clippy --workspace --all-targets` 和 `cargo fmt --check` **都盖不到它**。本轮实测它身上
+    # 有 8 个 clippy error（protocol.rs 常量断言、satori_translate 恒真比较、多处多余
+    # clone/引用、session.rs 四处 useless vec），**没有任何自动门槛会拦下**，全靠人手工清零。
+    # 故把它自己的门槛补在这里。
+    log "  [4a] Connect cargo fmt --check"
+    if ! "$CARGO" fmt --check 2>&1; then
+        fail "Connect 格式检查未通过：请在 ${CONNECT_DIR} 内运行 cargo fmt"
+    fi
+    log "  [4b] Connect cargo clippy --lib --tests（-D warnings）"
+    # 刻意不用 `if ! cmd | tail`：那样判断的是 tail 的状态（恒 0），门禁永远不会红。
+    # 本会话已两次被「管道吃掉退出码」坑到，这里显式落盘再取 $?。
+    set +e
+    "$CARGO" clippy --lib --tests -- -D warnings >/tmp/ci-connect-clippy.log 2>&1
+    CC_STATUS=$?
+    set -e
+    if [[ $CC_STATUS -ne 0 ]]; then
+        tail -25 /tmp/ci-connect-clippy.log
+        fail "Connect clippy 未过门槛：Connect 不在宿主 workspace 内，宿主 clippy 盖不到它，只有这里能拦"
+    fi
+    log "  [4c] Connect cargo test（单元 + dual_process_e2e）"
     set +e
     CT_OUTPUT=$("$CARGO" test 2>&1)
     CT_STATUS=$?
