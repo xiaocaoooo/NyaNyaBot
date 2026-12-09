@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # NyaNyaBot 完整测试脚本（本地 / CI 通用）。
 #
-# 覆盖四个层级，任何一步失败即退出：
+# 覆盖五个层级，任何一步失败即退出：
+#   0. 孤儿 .rs 检测              —— 找出未被任何 mod 声明引用、因此**完全不参与编译**的文件
+#      （其中的 #[test] 永不执行；本会话已三次踩到这一类问题，详见第 0 层注释）
 #   1. cargo fmt --check          —— 格式门槛
 #   2. cargo clippy --all-targets —— 静态检查门槛（-D warnings，零告警）
-#   3. 宿主 cargo test --workspace —— 全部单元测试 + 14 个集成测试二进制
+#   3. 宿主 cargo test --workspace —— 全部单元测试 + 集成测试二进制
 #      （含真实 TCP e2e、OneBot 四传输 e2e、插件 gRPC 子进程、
 #        Web REST/鉴权；postgres_logs 连不上 PG 时自动 skip）
-#   4. Connect 侧测试             —— 166 单元 + dual_process_e2e 双进程 e2e
+#   3.5 生产环境黑盒 E2E          —— e2e_full 场景（拉真实宿主/插件进程，串行跑）
+#   4. Connect 侧测试             —— lib 单元 + dual_process_e2e 双进程 e2e
+#      注意：Connect 不是宿主 workspace 的 member，第 2 层的 clippy/fmt **盖不到它**，
+#      需按其仓库自身门槛单独检查（见 .agents/docs/ci-testing.md）。
 #
 # 用法：
 #   ./scripts/ci-test.sh              # 完整跑（默认）
@@ -58,6 +63,32 @@ if [[ ! -d "$CONNECT_DIR/src" ]]; then
 else
     log "宿主   = $HOST_DIR"
     log "Connect = $CONNECT_DIR"
+fi
+
+# ---------- 第 0 层：孤儿 .rs 检测（存在但永不参与编译的文件）----------
+# 为什么要有这一层：Rust 里未被任何 `mod` 声明的 .rs 文件**完全不进编译单元**——
+# 其中的 #[test] 永不执行、编译器一行都不检查。本会话已三次踩到：
+#   ① 宿主侧 1892 行 satori translate.rs/element.rs 死副本（PR #16 消除重复的漏网）
+#   ② Connect 侧 src/downstream/satori_translate.rs（200 行，被顶层同名模块整体取代）
+#   ③ 新建测试夹具 tests/e2e_full/rig.rs 忘了在 main.rs 加 `mod rig;`
+# 人眼扫不出来，故立此机检。--allow 里的是**已上报待批准删除**的已知死文件，
+# 显式登记而非默默放过：一旦有人给它加了 mod 声明或删了文件，这里都要跟着改。
+log "── [0/4] 孤儿 .rs 检测（未被任何 mod 引用的文件不参与编译）"
+ORPHAN_ALLOW=(--allow "src/downstream/satori_translate.rs")
+if [[ -s "$SCRIPT_DIR/check-orphan-rs.py" ]]; then
+  PYTHON_BIN="${PYTHON_BIN:-python3}"
+  if command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+    "$PYTHON_BIN" "$SCRIPT_DIR/check-orphan-rs.py" \
+      "$HOST_DIR/crates/nyanyabot" \
+      "$HOST_DIR/crates/nyanyabot-plugin-e2efull" \
+      ${CONNECT_DIR:+"$CONNECT_DIR"} \
+      "${ORPHAN_ALLOW[@]}" \
+      || fail "存在孤儿 .rs 文件：它们不参与编译，测试不会执行、错误也不会被发现"
+  else
+    log "跳过（未找到 $PYTHON_BIN）"
+  fi
+else
+  log "跳过（scripts/check-orphan-rs.py 不存在）"
 fi
 
 # ---------- 第 1 层：格式 ----------
