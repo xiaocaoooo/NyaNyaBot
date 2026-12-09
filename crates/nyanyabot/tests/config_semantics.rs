@@ -255,8 +255,10 @@ fn listener_switches_default_to_enabled() {
 
 #[test]
 fn message_dedup_defaults_to_on() {
-    let mut cfg = AppConfig::default();
-    cfg.message_dedup = None;
+    let mut cfg = AppConfig {
+        message_dedup: None,
+        ..Default::default()
+    };
     assert!(
         cfg.is_message_dedup_enabled(),
         "未配置时默认开启去重（对齐 Go）"
@@ -271,9 +273,11 @@ fn message_dedup_defaults_to_on() {
 /// 有人「顺手实现」插件级名单就会改变线上放行结果，所以钉住。
 #[test]
 fn is_allowed_enforces_only_global_access() {
-    let mut cfg = AppConfig::default();
-    cfg.global_access = AccessControl {
-        blacklist_users: vec![666],
+    let mut cfg = AppConfig {
+        global_access: AccessControl {
+            blacklist_users: vec![666],
+            ..Default::default()
+        },
         ..Default::default()
     };
     cfg.plugin_controls.insert(
@@ -325,16 +329,20 @@ fn rule(p: &str, r: &str) -> nyanyabot::util::overrides::OverrideRule {
 /// 顺序反了就变成监听器规则永远压过全局规则。
 #[test]
 fn command_overrides_put_global_before_listener_specific() {
-    let mut cfg = AppConfig::default();
-    let mut ctrl = PluginControl::default();
-    ctrl.command_overrides = HashMap::from([
-        (
-            "global".to_string(),
-            vec![rule(r"^/g ", "/global-rewritten ")],
-        ),
-        ("cmd.echo".to_string(), vec![rule(r"^/e ", "/echo ")]),
-    ]);
-    cfg.plugin_controls.insert("external.echo".into(), ctrl);
+    let ctrl = PluginControl {
+        command_overrides: HashMap::from([
+            (
+                "global".to_string(),
+                vec![rule(r"^/g ", "/global-rewritten ")],
+            ),
+            ("cmd.echo".to_string(), vec![rule(r"^/e ", "/echo ")]),
+        ]),
+        ..Default::default()
+    };
+    let cfg = AppConfig {
+        plugin_controls: HashMap::from([("external.echo".to_string(), ctrl)]),
+        ..Default::default()
+    };
 
     let out = cfg.command_overrides("external.echo", "cmd.echo");
     assert_eq!(out.len(), 2, "两段都要拼进来");
@@ -361,8 +369,10 @@ fn command_overrides_put_global_before_listener_specific() {
 
 #[test]
 fn effective_command_prefix_prefers_per_plugin_override() {
-    let mut cfg = AppConfig::default();
-    cfg.message_prefix = r"^/(?P<content>.+)$".into();
+    let mut cfg = AppConfig {
+        message_prefix: r"^/(?P<content>.+)$".into(),
+        ..Default::default()
+    };
     assert_eq!(
         cfg.effective_command_prefix("unknown.plugin"),
         r"^/(?P<content>.+)$",
