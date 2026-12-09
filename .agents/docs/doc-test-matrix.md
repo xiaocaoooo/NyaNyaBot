@@ -9,8 +9,15 @@
 
 | 侧 | 单元测试 | 集成测试 | 黑盒 E2E |
 |---|---|---|---|
-`nyanyabot-connect` | 104 | 3（`tests/dual_process_e2e.rs`）| — |
-`nyanyabot`（宿主） | 245 | 13 个集成测试二进制（`tests/*.rs`，ci-test.sh 3 层 282 全含）| 25 场景（`tests/e2e_full/`，3.5 层，见 `e2e-production.md`）|
+`nyanyabot-connect` | 以实测为准（曾写 104）| 3（`tests/dual_process_e2e.rs`）| — |
+`nyanyabot`（宿主） | 以实测为准（曾写 245）| 13+ 个集成测试二进制（`tests/*.rs`，ci-test.sh 第 3 层全含；曾写「282」）| `tests/e2e_full/` 场景（3.5 层，见 `e2e-production.md`；曾写「25」）|
+
+> **本表刻意不写测试总数。** 本表的作用是「文档 ↔ 测试的映射是否齐全」，
+> 而计数会随每轮补测增长——这里曾同时写着 104 / 245 / 282 / 25，**四个数字全部过期**。
+> 取当前真实数量：
+> `cargo test -p nyanyabot --lib`、`cargo test -p nyanyabot-connect --lib`、
+> `grep -c '^async fn scenario_' crates/nyanyabot/tests/e2e_full/main.rs`，
+> 或直接看 `./scripts/ci-test.sh` 的 `[ci-test]` 汇总行。
 
 ---
 
@@ -135,9 +142,10 @@ Connect 只做管道：事件原样包装成 `Message::Event` | `bridge::tests::
 
 > 注：`lookup_group_name` / `all_bots` 的聚合语义目前**没有独立单测**（见 §十一）。
 
-## 十之二、`e2e-production.md`（25 场景黑盒 E2E）
+## 十之二、`e2e-production.md`（黑盒 E2E 场景，数量以该文档与实测为准）
 
-> 本矩阵的场景 → 测试名映射即 `e2e-production.md` §二的「场景矩阵」25 行，
+> 本矩阵的场景 → 测试名映射即 `e2e-production.md` §二的「场景矩阵」全部行
+> （本节旧版曾写死「25 行」，实际会随补测增长，故不再写数）。
 > 每行的场景名就是 `#[tokio::test]` 测试函数名（`scenario_*`）。
 > CI 跑法与预热/串行/Connect 缺失降级策略见 `ci-testing.md` §一 3.5 层。
 
