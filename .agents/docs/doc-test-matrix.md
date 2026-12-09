@@ -50,7 +50,7 @@ I-002 `Transport` 由 `Arc<Mutex>` 独占、方向内保序 | `crypto::tests::ha
 I-004 `decode_frame` 用 `Option` 表达「未收全」 | 同 §二前三行 |
 I-005 `bot_ids()` 用 `try_read` 不阻塞 | **无直接单测**（见 §五）|
 I-006 握手失败不泄露 key_id 是否存在 | `link::tests::unknown_key_id_is_rejected_without_leaking` |
-I-007 WebUI 只读且脱敏 | `webui::tests::escape_handles_dangerous_chars`、`webui::tests::invalid_addr_is_rejected`（脱敏靠代码常量表，无断言式测试）|
+I-007 WebUI 只读且脱敏 | ⚠️ 「脱敏」部分**不成立**（详见 §十一 更正行：`GET /api/config` 会回吐明文 `webui.password`）。已断言的部分只有 `webui::tests::escape_handles_dangerous_chars`、`webui::tests::invalid_addr_is_rejected`，两者均为地址/转义校验，不覆盖密钥脱敏 |
 I-008 多形态出站优先 HTTP API | `onebot_multi::tests::http_only_is_not_empty`、`onebot_multi::tests::call_without_any_form_fails` |
 
 ## 四、`connect-config-guide.md`（配置与配对）
@@ -157,7 +157,7 @@ stats 递增 | `scenario_stats_increment`（两次 full_stat recv_count 严格�
 `environment.md` 全文 | 描述工具链与环境约束（`zsh -l`、磁盘），属运行环境契约，无法以单测表达 |
 心跳超时断链（`server.rs`） | 需真实 30 秒级定时器与链路中断，单测会拖慢且不稳定；已由 `pong_updates_last_pong_and_ping_gets_reply` 覆盖「时间戳刷新 + Ping 回 Pong」这一半，超时判定留待 e2e |
 `bot_ids()` 的 `try_read` 不阻塞 | 需要构造锁竞争时序，测试价值低于成本；行为靠代码审查保证 |
-WebUI 字段脱敏 | 依赖人工检查输出中不含密钥；`escape_handles_dangerous_chars` 只覆盖转义 |
+WebUI 字段脱敏 | **本行原断言不成立，已更正**：原写「依赖人工检查输出中不含密钥」，实测为伪——登录后 `GET /api/config` 就是 `Json(store.get())`，而 `WebUIConfig.password` 无任何 serde 跳过，全仓 `web/*.rs` 无 mask/redact 实现，故该端点**确实回吐明文 WebUI 密码**。`escape_handles_dangerous_chars` 只覆盖地址转义，与密钥脱敏无关。已上报待决策（仅锁定 / serde 脱敏 / 新增脱敏端点）；`web/mod.rs` 内有**行为锁定测试**记录现状，将来无论选哪种修法都会让它变红以逼本表更新 |
 4 种 OneBot 传输的真实协议端交互 | 需真实 NapCat/LLBot，已由 `onebot_transports_e2e.rs` 的 mock 与 `connect_realnet_e2e.rs` / `connect_ws_e2e.rs` 的真实 socket 覆盖主要路径 |
 真实宿主二进制双进程 e2e | 宿主需完整配置 + 数据库，成本过高；现为「Connect 真子进程 + 同协议 mock 宿主」 |
 `lookup_group_name` / `all_bots` 聚合 | 现有 e2e 间接覆盖，缺显式断言（记为待补） |
