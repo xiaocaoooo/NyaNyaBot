@@ -184,3 +184,26 @@ scripts/ci-test.sh: line 202: ORPHANS_AFTER<乱码>: unbound variable
 ### 缓存清理
 `cargo clean`：宿主 worktree **5.5 GiB** + Connect **656.9 MiB**，合计回收 **6.15 GiB**
 （可用 15 Gi → 21 Gi）。代价是下次构建需全量重编（约 10 分钟），所以只在收口后做。
+
+## 9. 收口之后又落地的两项 CI 门禁（提交 `5d5f682` / `71b4df7`）
+
+**Connect 覆盖死角**：Connect 是宿主 path 依赖但**不是 workspace member**，宿主第 2 层的
+`clippy --workspace --all-targets` 与 `cargo fmt --check` 都盖不到它（本轮实测其上有 8 个
+clippy error 不会被任何门槛拦下）。已在第 4 层补 `[4a] fmt --check` → `[4b] clippy --lib
+--tests -D warnings` → `[4c] test`；`cargo clean` 后冷跑实测 `FMT_EXIT=0` / `CLIPPY_EXIT=0`。
+**`.github/workflows/ci.yml` 无需改动**（已 checkout Connect 且带 `CONNECT_DIR` 调本脚本）。
+
+**「禁止 workspace 级 cargo fmt」机检**：判断结论是**从格式状态分辨是死路** —— 仓库本身
+`cargo fmt --all --check` 全绿（0 处差异），跑过 fmt 不留任何异常。改用 diff 口径：
+`.rs` 文件的改动若在 `git diff -w --ignore-blank-lines` 下**完全消失**，即为纯格式化。
+`scripts/check-fmt-only-churn.sh` 按此判定并接入第 0 层；有意的大格式化必须用
+`FMT_CHURN_OK="<文件>"` 显式豁免，使「顺手格式化」从此要留记录。
+
+两点不要误解：
+- 第 0 层在**没有基线引用**时会 `log` 明确跳过，不是静默通过；PR 场景设 `CI_BASE_REF` 或
+  `GITHUB_BASE_REF` 才生效。
+- 该机检**有已知盲区**：rustfmt 的 item 重排类改动在 `-w` 下仍存在，抓不到。
+
+四路验证记录：真实工作区 rc=0 / 注入纯缩进 rc=1（抓到）/ 有实质改动 rc=0（不误报）/
+第 0 层三条分支（跳过、生效、绿）均符合预期。金丝雀一律建在 `/tmp` 临时仓，未在真实
+工作区注入任何假改动。
