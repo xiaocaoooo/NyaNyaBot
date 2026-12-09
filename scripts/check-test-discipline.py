@@ -58,9 +58,22 @@ ASSERTION = re.compile(
     r"|\bpanic!\s*\(|\bunreachable!\s*\(|\bensure!\s*\("
 )
 # 弱谓词同样要覆盖 ensure!：`ensure!(x.is_ok(), "..")` 与 `assert!(x.is_ok())` 一样松。
+#
+# 2026-12-09 修正：原来把 `is_empty` 也当弱谓词，产生**假阳性**。
+# 起因是插件 agent 写了一条正确契约测试：
+#     assert!(d.exports.is_empty(), "不得导出方法：{:?}", d.exports);
+#     assert!(d.crons.is_empty(), …);  assert!(d.dependencies.is_empty(), …);
+# 被我的扫描器报成"只有弱断言"。**正向 is_empty() 断言的是具体期望值「必须为空」**，
+# 而"这个组件不导出任何东西 / 不声明任何依赖"本身就是契约内容，与 `is_ok()`
+# （丢掉 payload 只问成没成）根本不是一类。
+# 真正弱的是**取反**形式：`assert!(!v.is_empty())` 只说"有东西"，不说有什么 —— 那才留得住
+# 行为漂移。所以拆成两条判据：WEAK 不含 is_empty；WEAK_NONEMPTY 专抓取反的 is_empty。
 WEAK = re.compile(
     r"(?:assert|ensure)!\s*\(\s*[^,;]{0,140}?\.\s*"
-    r"(?:is_object|is_array|is_some|is_ok|is_err|is_empty)\s*\(\s*\)\s*[,)]"
+    r"(?:is_object|is_array|is_some|is_ok|is_err)\s*\(\s*\)\s*[,)]"
+)
+WEAK_NONEMPTY = re.compile(
+    r"(?:assert|ensure)!\s*\(\s*!\s*[^,;]{0,140}?\.\s*is_empty\s*\(\s*\)\s*[,)]"
 )
 SLEEP = re.compile(r"(?:tokio::)?time::sleep|thread::sleep")
 WALLCLOCK = re.compile(r"SystemTime|Instant::now|now_ms")
@@ -108,7 +121,10 @@ def main(argv: list[str]) -> int:
             scanned += 1
             tag = f"{path.name}::{name}"
 
-            n_assert, n_weak = len(ASSERTION.findall(block)), len(WEAK.findall(block))
+            # 两类弱判据互斥（一条要求 `.is_ok()` 之类，一条要求 `!….is_empty()`），
+            # 相加不会重复计数；正向 `is_empty()` 不计入弱断言（见 WEAK 上方注释）。
+            n_assert = len(ASSERTION.findall(block))
+            n_weak = len(WEAK.findall(block)) + len(WEAK_NONEMPTY.findall(block))
             if n_assert == 0:
                 problems.append(f"{tag}  零断言（跑过了什么也没证明）")
             elif n_assert == n_weak:
