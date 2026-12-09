@@ -62,19 +62,31 @@
 - `git diff --numstat` 删除列全为 0
 - 收口通过后 commit（**不 push**），再清两侧 `target/`（当前外置盘约 16 Gi 可用）
 
-## 5. 待用户决策（本轮新增部分）
+## 5. 待用户决策（合并清单：单一入口）
 
-- `protocol/connect/server.rs:195-202`：`connect.path` 非空但非法（漏前导斜杠 / 纯空白）
-  会让宿主**启动 panic**，且报 axum 路由消息而非「connect.path 写错」；同函数内
-  `addr` 却有 `map_err` 可读错误 ⇒ 双重标准。建议按 addr 同风格加校验
-- httpwebhook 空 `secret` 不校验**是文档明示的设计**（且用恒定时间比较防时序侧信道），
-  **不是缺陷**；只建议留空时启动打 `warn`
-- Connect 装配层三条：`bail!` 判据两处实现致其一不可达（`is_empty()` 已存在却没被用）、
-  `build_downstream` 早于密钥校验致日志顺序误导排障、建议抽 `resolve_self_id` 使
-  `self_id` 兜底链可零 I/O 测试
-- 既有测试瑕疵（缓一轮）：Connect `config.rs` / `onebot.rs` 多处
-  `expect_err("…{id}…")` **不做插值**，花括号是字面量。可机检（`expect_err`/`panic!`
-  里出现 `{`）
+按「用户能否自己发现这个故障」排序 —— **越靠前越该先排**，不可观测的故障排查成本最高。
+
+| # | 位置 | 现象 | 备注 |
+| --- | --- | --- | --- |
+| 1 | `protocol/satori/api.rs:93` | **完全没有超时**（对照 `onebot/httpapi.rs:113` 有）。上游 accept 后不回字节 ⇒ `call` **永久挂起**，症状「发消息毫无反应」且**无任何可观测错误**；附带每次新建 `Client`、零连接复用 | 现在测不了：唯一测法是真造一个永挂调用 |
+| 2 | `onebot/httpwebhook.rs:79`、`protocol/connect/server.rs:195` | 非法 `path` 交给 axum `route()` **panic**，panic 点在 `spawn` **之前** ⇒ 一路协议漏斜杠**整个宿主起不来**；两守卫不一致（webhook `trim()`、connect 不 trim）⇒ `path:"  "` 一边回落一边 panic | 现状已锁定；修法属行为变更 |
+| 3 | `httpwebhook.rs:82-88`、`server.rs:206-212`，**以及 Connect `src/webui.rs:95`** | bind 失败被吞进 `warn!` 并返回 `Ok(handle)`，实际端口从不回报 ⇒ 端口被占时**无法区分「在监听」与「已静默退出」** | **跨仓库同形态 ⇒ 系统性模式，建议统一修法而非各修一处** |
+| 4 | `plugin/mod.rs:74` | `update_descriptor` 不校验 id 一致性 ⇒ `key`/`plugin_id` 错配、三视图互相矛盾、**只有 key 能注销** ⇒「看得见、调不动、删不掉」的泄漏；调用方正是插件自己 | 修法改变插件可见行为 |
+| 5 | Connect `main.rs:234-242 / 256-264` | `bail!` 判据两处实现不同，致前一处对 private_api/satori/milky **不可达**（`is_empty()` 已存在却没被用）；`build_downstream` 早于 `key_id_bytes` 校验 ⇒ 日志顺序误导排障 | 纯重构即可测（建议抽 `resolve_self_id`） |
+| 6 | Connect `satori.rs:74-79`、`milky.rs:58-64` | `https://` 静默降级成 `ws://`（无端口默认连 **80 明文**），而同文件 `http_post` 硬拒 https ⇒ 同一配置一半硬拒一半降级 | 修需 TLS 后端（`Cargo.toml:41` 未启用）；现状已被两条自述式用例钉住 |
+| 7 | 宿主 `GET /api/config` | 登录后回吐**明文 webui 密码**（`config/mod.rs:336` 无 serde 跳过，全仓无脱敏） | 已用「行为锁定」测试钉住；脱敏属 REST shape 变更 |
+| 8 | Connect `downstream/satori_translate.rs` | 200 行**永不参与编译**的死文件 | 已用「移走 + 强制重编译零 error」决定性证明 |
+
+**非缺陷、别当 bug 报**：`httpwebhook` 空 `secret` 不校验**是文档明示设计**，且用恒定时间比较防时序侧信道。
+
+**基线遗留弱断言**（改它会产生删除行，本轮按约束未动）：`satori/api.rs:248-249/338`、
+httpwebhook 5 处 `check_inbound_token(...).is_err()`。另 Connect `config.rs`/`onebot.rs` 多处
+`expect_err("…{id}…")` **不做插值**（花括号是字面量），可机检。
+
+**门禁盲点**：`clippy --all-targets -- -D warnings` **拦不下** `cargo::unused_dependencies`
+（cargo 清单级提示，不是 rustc lint）⇒ `axum-extra`/`futures`/`tower-http` 三条未使用依赖长期
+无人管。要真拦需 `cargo machete` 一类独立工具。我没擅自删：grep 看不见宏生成的使用，
+决定性证据只能是删后能否编译。
 
 ## 6. 本轮方法论（写给别人看的）
 
