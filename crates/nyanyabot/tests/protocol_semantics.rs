@@ -247,9 +247,11 @@ fn all_bot_ids_is_deduped_and_ascending() {
 #[test]
 fn registry_len_is_empty_are_consistent() {
     let mut reg = ProtocolRegistry::new();
-    assert!(reg.is_empty() && reg.len() == 0);
+    assert!(reg.is_empty());
+    assert!(reg.adapters().is_empty());
     reg.register(FakeAdapter::new(ProtocolKind::OneBot, vec![1]));
-    assert!(!reg.is_empty() && reg.len() == 1);
+    assert!(!reg.is_empty());
+    assert_eq!(reg.len(), 1);
     assert_eq!(reg.adapters().len(), 1);
 }
 

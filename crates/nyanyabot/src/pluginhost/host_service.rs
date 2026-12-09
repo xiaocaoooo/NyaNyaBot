@@ -423,7 +423,10 @@ mod tests {
         state.bind_token("com.old", "shared");
         state.bind_token("com.new", "shared");
         // 后写覆盖：token 表以 token 为主键，一份 token 只能指向一个插件。
-        assert_eq!(state.plugin_id_for_token("shared").as_deref(), Some("com.new"));
+        assert_eq!(
+            state.plugin_id_for_token("shared").as_deref(),
+            Some("com.new")
+        );
         assert_eq!(state.tokens.read().unwrap().len(), 1);
     }
 
@@ -486,7 +489,10 @@ mod tests {
                 for i in 0..50 {
                     let token = format!("tok-{t}-{i}");
                     s.bind_token(&format!("com.p{t}"), &token);
-                    assert_eq!(s.plugin_id_for_token(&token).as_deref(), Some(&*format!("com.p{t}")));
+                    assert_eq!(
+                        s.plugin_id_for_token(&token).as_deref(),
+                        Some(&*format!("com.p{t}"))
+                    );
                 }
             }));
         }
@@ -494,7 +500,10 @@ mod tests {
             h.join().expect("no panic under concurrent bind");
         }
         assert_eq!(state.tokens.read().unwrap().len(), 8 * 50);
-        assert_eq!(state.plugin_id_for_token("tok-3-42").as_deref(), Some("com.p3"));
+        assert_eq!(
+            state.plugin_id_for_token("tok-3-42").as_deref(),
+            Some("com.p3")
+        );
     }
 
     #[test]
@@ -555,7 +564,9 @@ mod tests {
     #[tokio::test]
     async fn call_one_bot_without_token_metadata_is_unauthenticated() {
         let (state, _rec, _dir) = recording_state();
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         let err = HostService::call_one_bot(
             &svc,
             request_with_token(call_one_bot_req(json!({}), "t1"), None),
@@ -570,7 +581,9 @@ mod tests {
     async fn call_one_bot_with_unbound_token_is_unauthenticated() {
         let (state, rec, _dir) = recording_state();
         state.bind_token("com.a", "tok-a");
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         let err = HostService::call_one_bot(
             &svc,
             request_with_token(call_one_bot_req(json!({}), "t1"), Some("tok-evil")),
@@ -587,7 +600,9 @@ mod tests {
     async fn call_one_bot_with_bound_token_forwards_action_params_self_id() {
         let (state, rec, _dir) = recording_state();
         state.bind_token("com.a", "tok-a");
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         let resp = HostService::call_one_bot(
             &svc,
             request_with_token(
@@ -617,7 +632,9 @@ mod tests {
     async fn call_one_bot_empty_params_json_becomes_null() {
         let (state, rec, _dir) = recording_state();
         state.bind_token("com.a", "tok-a");
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         HostService::call_one_bot(
             &svc,
             request_with_token(call_one_bot_req(Value::Null, "tr"), Some("tok-a")),
@@ -632,7 +649,9 @@ mod tests {
     async fn call_one_bot_malformed_params_json_is_invalid_argument() {
         let (state, rec, _dir) = recording_state();
         state.bind_token("com.a", "tok-a");
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         let raw = CallOneBotRequest {
             action: "x".into(),
             params_json: b"{not json".to_vec(),
@@ -651,7 +670,9 @@ mod tests {
         let (state, rec, _dir) = recording_state();
         rec.fail.store(true, std::sync::atomic::Ordering::Relaxed);
         state.bind_token("com.a", "tok-a");
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         let err = HostService::call_one_bot(
             &svc,
             request_with_token(call_one_bot_req(json!({}), "tr"), Some("tok-a")),
@@ -666,7 +687,9 @@ mod tests {
     async fn call_one_bot_non_blank_trace_id_counts_plugin_sent() {
         let (state, _rec, _dir) = recording_state();
         state.bind_token("com.a", "tok-a");
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         HostService::call_one_bot(
             &svc,
             request_with_token(call_one_bot_req(json!({}), "trace-1"), Some("tok-a")),
@@ -675,7 +698,13 @@ mod tests {
         .unwrap();
         // Go 侧语义：只有带 trace_id 的调用才计入「插件主动发送」。
         assert_eq!(
-            state.plugin_sent.read().unwrap().get("com.a").unwrap().load(Ordering::Relaxed),
+            state
+                .plugin_sent
+                .read()
+                .unwrap()
+                .get("com.a")
+                .unwrap()
+                .load(Ordering::Relaxed),
             1
         );
         let snap = state.stats.snapshot();
@@ -690,7 +719,9 @@ mod tests {
     async fn call_one_bot_blank_or_whitespace_trace_id_is_not_counted() {
         let (state, _rec, _dir) = recording_state();
         state.bind_token("com.a", "tok-a");
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         for trace in ["", "   "] {
             HostService::call_one_bot(
                 &svc,
@@ -718,7 +749,9 @@ mod tests {
         let (state, _rec, _dir) = recording_state();
         state.bind_token("com.victim", "tok-victim");
         state.bind_token("com.attacker", "tok-attacker");
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         HostService::call_one_bot(
             &svc,
             request_with_token(call_one_bot_req(json!({}), "tr"), Some("tok-attacker")),
@@ -735,15 +768,20 @@ mod tests {
     #[tokio::test]
     async fn call_dependency_without_token_is_unauthenticated() {
         let (state, _rec, _dir) = recording_state();
-        let svc = HostServiceImpl { state: state.clone() };
-        let err = HostService::call_dependency(&svc, request_with_token(
-            CallDependencyRequest {
-                target_plugin_id: "com.b".into(),
-                method: "ping".into(),
-                params_json: Vec::new(),
-            },
-            None,
-        ))
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
+        let err = HostService::call_dependency(
+            &svc,
+            request_with_token(
+                CallDependencyRequest {
+                    target_plugin_id: "com.b".into(),
+                    method: "ping".into(),
+                    params_json: Vec::new(),
+                },
+                None,
+            ),
+        )
         .await
         .expect_err("缺 token 必须拒绝");
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
@@ -754,7 +792,9 @@ mod tests {
     async fn call_dependency_with_unknown_token_is_unauthenticated() {
         let (state, _rec, _dir) = recording_state();
         state.bind_token("com.a", "tok-a");
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         let err = HostService::call_dependency(
             &svc,
             request_with_token(
@@ -778,7 +818,9 @@ mod tests {
         // 注意它是 gRPC OK + StructuredError 业务错误，而不是 transport 错误。
         let (state, _rec, _dir) = recording_state();
         state.bind_token("com.a", "tok-a");
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         let resp = HostService::call_dependency(
             &svc,
             request_with_token(
@@ -808,7 +850,9 @@ mod tests {
     #[tokio::test]
     async fn get_stats_without_token_is_unauthenticated() {
         let (state, _rec, _dir) = recording_state();
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         let err = HostService::get_stats(&svc, request_with_token(GetStatsRequest {}, None))
             .await
             .expect_err("缺 token 必须拒绝");
@@ -819,7 +863,9 @@ mod tests {
     #[tokio::test]
     async fn get_stats_with_unknown_token_is_unauthenticated() {
         let (state, _rec, _dir) = recording_state();
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         let err = HostService::get_stats(
             &svc,
             request_with_token(GetStatsRequest {}, Some("tok-nope")),
@@ -836,14 +882,14 @@ mod tests {
         state.bind_token("com.a", "tok-a");
         state.stats.inc_recv();
         state.stats.inc_recv();
-        let svc = HostServiceImpl { state: state.clone() };
-        let resp = HostService::get_stats(
-            &svc,
-            request_with_token(GetStatsRequest {}, Some("tok-a")),
-        )
-        .await
-        .expect("合法 token 应放行")
-        .into_inner();
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
+        let resp =
+            HostService::get_stats(&svc, request_with_token(GetStatsRequest {}, Some("tok-a")))
+                .await
+                .expect("合法 token 应放行")
+                .into_inner();
         assert_eq!(resp.recv_count, 2);
         assert_eq!(resp.sent_count, 0);
         // uptime 是人性化时长字符串，不能为空。
@@ -865,7 +911,9 @@ mod tests {
     #[tokio::test]
     async fn report_progress_without_token_is_unauthenticated() {
         let (state, _rec, _dir) = recording_state();
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         let err = HostService::report_command_progress(
             &svc,
             request_with_token(progress_req("tr", "effective"), None),
@@ -879,7 +927,9 @@ mod tests {
     #[tokio::test]
     async fn report_progress_with_unknown_token_is_unauthenticated() {
         let (state, _rec, _dir) = recording_state();
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         let err = HostService::report_command_progress(
             &svc,
             request_with_token(progress_req("tr", "effective"), Some("tok-x")),
@@ -894,7 +944,9 @@ mod tests {
     async fn report_progress_blank_trace_id_is_invalid_argument() {
         let (state, _rec, _dir) = recording_state();
         state.bind_token("com.a", "tok-a");
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         for trace in ["", "  "] {
             let err = HostService::report_command_progress(
                 &svc,
@@ -911,7 +963,9 @@ mod tests {
     async fn report_progress_unsupported_stage_is_invalid_argument() {
         let (state, _rec, _dir) = recording_state();
         state.bind_token("com.a", "tok-a");
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         for stage in ["begin", "done", "EFFECTIVE!", ""] {
             let err = HostService::report_command_progress(
                 &svc,
@@ -932,7 +986,9 @@ mod tests {
     async fn report_progress_stage_is_case_insensitive_and_trimmed() {
         let (state, _rec, _dir) = recording_state();
         state.bind_token("com.a", "tok-a");
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         // "EFFECTIVE" 带空格必须被接受，因为实现做了 trim + to_ascii_lowercase。
         HostService::report_command_progress(
             &svc,
@@ -946,7 +1002,9 @@ mod tests {
     async fn report_progress_unknown_trace_id_is_ignored_softly() {
         let (state, _rec, _dir) = recording_state();
         state.bind_token("com.a", "tok-a");
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         // 迟到的进度上报（命令已结束）不能报错，否则插件会看到无意义的失败。
         HostService::report_command_progress(
             &svc,
@@ -972,7 +1030,9 @@ mod tests {
                 start_sent: false,
             },
         );
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         HostService::report_command_progress(
             &svc,
             request_with_token(progress_req("tr-1", "effective"), Some("tok-b")),
@@ -1004,7 +1064,9 @@ mod tests {
                 start_sent: false,
             },
         );
-        let svc = HostServiceImpl { state: state.clone() };
+        let svc = HostServiceImpl {
+            state: state.clone(),
+        };
         HostService::report_command_progress(
             &svc,
             request_with_token(progress_req("tr-1", "effective"), Some("tok-a")),

@@ -723,16 +723,7 @@ mod tests {
         let reverse_ws = ReverseWsServer::new(store.clone(), stats.clone());
         let protocols = Arc::new(ProtocolRegistry::new());
         let trigger = crate::triggerlog::Recorder::new(&crate::config::TriggerLogConfig::default());
-        let server = WebServer::new(
-            store,
-            pm,
-            stats,
-            host,
-            reverse_ws,
-            protocols,
-            trigger,
-            None,
-        );
+        let server = WebServer::new(store, pm, stats, host, reverse_ws, protocols, trigger, None);
         (server, dir)
     }
 
@@ -743,8 +734,9 @@ mod tests {
             .await
             .expect("read body")
             .to_bytes();
-        serde_json::from_slice(&bytes)
-            .unwrap_or_else(|e| panic!("响应体不是 JSON: {e} / {}", String::from_utf8_lossy(&bytes)))
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            panic!("响应体不是 JSON: {e} / {}", String::from_utf8_lossy(&bytes))
+        })
     }
 
     async fn body_text(res: Response) -> String {
@@ -790,8 +782,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK, "登录应成功");
-        let cookie = res
-            .headers()
+        res.headers()
             .get(header::SET_COOKIE)
             .expect("登录必须下发 cookie")
             .to_str()
@@ -799,8 +790,7 @@ mod tests {
             .split(';')
             .next()
             .unwrap()
-            .to_string();
-        cookie
+            .to_string()
     }
 
     // ---------- is_public_path ----------
@@ -871,10 +861,7 @@ mod tests {
         // ?next= 的值必须整体转义，否则原始查询串里的 & 会被当成新参数。
         assert_eq!(urlencoding_minimal("/"), "%2F");
         assert_eq!(urlencoding_minimal("/dashboard"), "%2Fdashboard");
-        assert_eq!(
-            urlencoding_minimal("/a?b=1&c=2"),
-            "%2Fa%3Fb%3D1%26c%3D2"
-        );
+        assert_eq!(urlencoding_minimal("/a?b=1&c=2"), "%2Fa%3Fb%3D1%26c%3D2");
         assert_eq!(urlencoding_minimal(""), "");
     }
 
@@ -981,7 +968,11 @@ mod tests {
     #[tokio::test]
     async fn api_without_cookie_returns_401_json() {
         let (server, _dir) = test_server("pw").await;
-        let res = server.router().oneshot(get("/api/config", None)).await.unwrap();
+        let res = server
+            .router()
+            .oneshot(get("/api/config", None))
+            .await
+            .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             body_json(res).await,
@@ -1016,7 +1007,11 @@ mod tests {
         let res = server.router().oneshot(get("/", None)).await.unwrap();
         assert_eq!(res.status(), StatusCode::FOUND);
         assert_eq!(
-            res.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+            res.headers()
+                .get(header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "/login/?next=%2F"
         );
     }
@@ -1125,10 +1120,7 @@ mod tests {
         assert!(raw.contains("Path=/"), "{raw}");
         assert!(raw.contains("HttpOnly"), "{raw}");
         assert!(raw.contains("SameSite=Lax"), "{raw}");
-        assert!(
-            raw.contains(&format!("Max-Age={SESSION_MAX_AGE}")),
-            "{raw}"
-        );
+        assert!(raw.contains(&format!("Max-Age={SESSION_MAX_AGE}")), "{raw}");
         assert_eq!(SESSION_MAX_AGE, 30 * 24 * 60 * 60);
     }
 
@@ -1137,7 +1129,10 @@ mod tests {
         let (server, _dir) = test_server("pw").await;
         let app = server.router();
         let cookie = login(&app, "pw").await;
-        let res = app.oneshot(get("/api/config", Some(&cookie))).await.unwrap();
+        let res = app
+            .oneshot(get("/api/config", Some(&cookie)))
+            .await
+            .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let v = body_json(res).await;
         // /api/config 直接吐出整份 AppConfig，键形状是前端表单的契约。
@@ -1158,12 +1153,14 @@ mod tests {
 
         let res = app
             .clone()
-            .oneshot(Request::builder()
-                .method("POST")
-                .uri("/api/auth/logout")
-                .header(header::COOKIE, &cookie)
-                .body(Body::empty())
-                .unwrap())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
@@ -1224,7 +1221,12 @@ mod tests {
         let app = server.router();
         let cookie = login(&app, "pw").await;
         let res = app
-            .oneshot(json_request("PUT", "/api/config", json!([1, 2]), Some(&cookie)))
+            .oneshot(json_request(
+                "PUT",
+                "/api/config",
+                json!([1, 2]),
+                Some(&cookie),
+            ))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
@@ -1324,7 +1326,12 @@ mod tests {
             })
             .unwrap();
         let res = app
-            .oneshot(json_request("PUT", "/api/globals", json!({}), Some(&cookie)))
+            .oneshot(json_request(
+                "PUT",
+                "/api/globals",
+                json!({}),
+                Some(&cookie),
+            ))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
@@ -1561,12 +1568,7 @@ mod tests {
         let app = server.router();
         let cookie = login(&app, "pw").await;
         let res = app
-            .oneshot(
-                get(
-                    "/api/info?id=abc&type=user",
-                    Some(&cookie),
-                ),
-            )
+            .oneshot(get("/api/info?id=abc&type=user", Some(&cookie)))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
@@ -1612,7 +1614,10 @@ mod tests {
             frontend_asset_candidates("/"),
             vec!["index.html".to_string()]
         );
-        assert_eq!(frontend_asset_candidates(""), vec!["index.html".to_string()]);
+        assert_eq!(
+            frontend_asset_candidates(""),
+            vec!["index.html".to_string()]
+        );
     }
 
     #[test]
@@ -1640,7 +1645,10 @@ mod tests {
     fn frontend_asset_candidates_does_not_double_html_suffix() {
         assert_eq!(
             frontend_asset_candidates("/about.html"),
-            vec!["about.html".to_string(), "about.html/index.html".to_string()]
+            vec![
+                "about.html".to_string(),
+                "about.html/index.html".to_string()
+            ]
         );
     }
 
@@ -1692,20 +1700,24 @@ mod tests {
 
     #[test]
     fn embedded_file_response_adds_html_charset_and_guesses_mime() {
-        let html = embedded_file_response(
-            "index.html",
-            b"<html></html>".to_vec(),
-            StatusCode::OK,
-        );
+        let html = embedded_file_response("index.html", b"<html></html>".to_vec(), StatusCode::OK);
         assert_eq!(html.status(), StatusCode::OK);
         assert_eq!(
-            html.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+            html.headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "text/html; charset=utf-8"
         );
 
         let css = embedded_file_response("a.css", b"body{}".to_vec(), StatusCode::OK);
         assert_eq!(
-            css.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+            css.headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "text/css"
         );
 
@@ -1845,7 +1857,483 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::FOUND);
-        assert_eq!(res.headers().get(header::LOCATION).unwrap().to_str().unwrap(), "/login/?next=%2Fsettings%2Fplugins");
+        assert_eq!(
+            res.headers()
+                .get(header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "/login/?next=%2Fsettings%2Fplugins"
+        );
         assert!(body_text(res).await.is_empty());
+    }
+
+    // ---------- 全站鉴权矩阵 ----------
+
+    /// 带 chatlog 的测试装配：用于驱动 apply_config_patch_side_effects 的 chatlog 分支。
+    /// 与 test_server 一样只构造对象，从不 bind HTTP 端口。
+    async fn test_server_with_chatlog(
+        password: &str,
+    ) -> (Arc<WebServer>, TempDir, Arc<ChatRecorder>) {
+        let dir = TempDir::new().expect("tempdir");
+        let store = Store::new(dir.path()).expect("store");
+        store
+            .update(|cfg| cfg.webui.password = password.to_string())
+            .expect("set password");
+        let pm = Manager::new();
+        let stats = Stats::new();
+        let call_onebot: crate::pluginhost::host_service::CallOneBotFn =
+            Arc::new(|_action, _params, _self_id, _trace| {
+                Box::pin(async move { Ok(crate::onebot::ob11::ApiResponse::default()) })
+            });
+        let host = PluginHost::new(pm.clone(), store.clone(), stats.clone(), call_onebot)
+            .await
+            .expect("plugin host");
+        let reverse_ws = ReverseWsServer::new(store.clone(), stats.clone());
+        let protocols = Arc::new(ProtocolRegistry::new());
+        let trigger = crate::triggerlog::Recorder::new(&crate::config::TriggerLogConfig::default());
+        let chat = ChatRecorder::new(&crate::config::ChatLogConfig::default());
+        let server = WebServer::new(
+            store,
+            pm,
+            stats,
+            host,
+            reverse_ws,
+            protocols,
+            trigger,
+            Some(chat.clone()),
+        );
+        (server, dir, chat)
+    }
+
+    #[tokio::test]
+    async fn every_api_route_rejects_anonymous_requests() {
+        // 鉴权是中间件统一兜底的；这条表驱动测试锁的是「新增路由不会漏在门意外」。
+        let (server, _dir) = test_server("pw").await;
+        let app = server.router();
+
+        let routes: Vec<(&str, &str, Option<Value>)> = vec![
+            ("GET", "/api/config", None),
+            ("PUT", "/api/config", Some(json!({}))),
+            ("GET", "/api/globals", None),
+            ("PUT", "/api/globals", Some(json!({"globals": {}}))),
+            ("GET", "/api/plugin-env", None),
+            (
+                "PUT",
+                "/api/plugin-env",
+                Some(json!({"plugin_env": {"K": "v"}})),
+            ),
+            ("GET", "/api/stats", None),
+            ("GET", "/api/bots", None),
+            ("GET", "/api/plugins", None),
+            ("GET", "/api/plugins/some.plugin", None),
+            ("GET", "/api/plugins/some.plugin/config", None),
+            ("GET", "/api/plugins/some.plugin/control", None),
+            (
+                "PUT",
+                "/api/plugins/some.plugin/config",
+                Some(json!({"config": {}})),
+            ),
+            ("PUT", "/api/plugins/some.plugin/switches", Some(json!({}))),
+            ("PUT", "/api/plugins/some.plugin/control", Some(json!({}))),
+            (
+                "POST",
+                "/api/plugins/some.plugin/test-override",
+                Some(json!({})),
+            ),
+            ("GET", "/api/trigger-logs", None),
+            ("GET", "/api/trigger-logs/stats", None),
+            ("GET", "/api/info?id=1", None),
+        ];
+
+        for (method, path, body) in routes {
+            let req = match body {
+                Some(v) => json_request(method, path, v, None),
+                None => get(path, None),
+            };
+            let res = app.clone().oneshot(req).await.expect(method);
+            assert_eq!(
+                res.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path} 匿名访问必须 401"
+            );
+            assert_eq!(
+                body_json(res).await["error"],
+                json!("unauthorized"),
+                "{method} {path} 的 401 错误体形状"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn every_get_api_route_is_reachable_after_login() {
+        // 与上一条成对：登录后仍回 401 就说明 session 判定或路由挂载写坏了。
+        // 只断言「不再是 401」——404/503 是这些路由在无插件、无数据库下的合法响应。
+        let (server, _dir) = test_server("pw").await;
+        let app = server.router();
+        let cookie = login(&app, "pw").await;
+
+        for path in [
+            "/api/config",
+            "/api/globals",
+            "/api/plugin-env",
+            "/api/stats",
+            "/api/bots",
+            "/api/plugins",
+            "/api/plugins/some.plugin",
+            "/api/plugins/some.plugin/config",
+            "/api/plugins/some.plugin/control",
+            "/api/trigger-logs",
+            "/api/trigger-logs/stats",
+            "/api/info?id=1",
+        ] {
+            let res = app.clone().oneshot(get(path, Some(&cookie))).await.unwrap();
+            assert_ne!(
+                res.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path} 带着有效 cookie 仍被拒"
+            );
+        }
+    }
+
+    // ---------- GET /api/config ----------
+
+    #[tokio::test]
+    async fn config_get_returns_whole_app_config_with_go_compatible_shape() {
+        let (server, _dir) = test_server("pw").await;
+        let app = server.router();
+        let cookie = login(&app, "pw").await;
+        let res = app
+            .oneshot(get("/api/config", Some(&cookie)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v = body_json(res).await;
+
+        // 顶层键必须齐全：前端 Settings 页直接按这些键取值，少一个就整页崩。
+        for key in [
+            "onebot",
+            "webui",
+            "message_prefix",
+            "global_access",
+            "chat_log",
+            "trigger_log",
+            "dedup",
+            "bot_access",
+            "message_dedup",
+            "global_sleep_timeout",
+        ] {
+            assert!(
+                v.get(key).is_some(),
+                "GET /api/config 缺顶层键 {key}：{v:?}"
+            );
+        }
+
+        // 键名与 ensure_defaults 之后的默认值也要锁住（这些都是 Go 版契约）。
+        assert_eq!(
+            v["onebot"]["reverse_ws"]["listen_addr"],
+            json!("0.0.0.0:3001")
+        );
+        assert_eq!(v["onebot"]["reverse_ws"]["access_token"], json!(""));
+        assert_eq!(v["webui"]["listen_addr"], json!("0.0.0.0:3000"));
+        assert_eq!(v["webui"]["auto_refresh"], json!(true));
+        assert_eq!(v["webui"]["refresh_interval"], json!(1));
+        assert_eq!(v["global_sleep_timeout"], json!(60));
+        assert_eq!(v["message_dedup"], json!(true));
+        assert_eq!(v["dedup"]["backend"], json!("memory"));
+        assert_eq!(v["dedup"]["ttl_seconds"], json!(3600));
+        assert_eq!(v["trigger_log"]["enabled"], json!(false));
+        assert_eq!(v["trigger_log"]["queue_size"], json!(1000));
+        assert_eq!(v["trigger_log"]["batch_size"], json!(100));
+        assert_eq!(v["trigger_log"]["batch_interval"], json!("5s"));
+        assert!(v["global_access"].is_object(), "global_access 必须是对象");
+        assert_eq!(v["bot_access"]["default_policy"], json!("allow"));
+        assert_eq!(v["bot_access"]["reject_behavior"], json!("disconnect"));
+    }
+
+    #[tokio::test]
+    async fn config_get_reflects_a_write_immediately() {
+        // Store 是唯一真源：PUT 之后 GET 必须看到同一个值。
+        let (server, _dir) = test_server("pw").await;
+        let app = server.router();
+        let cookie = login(&app, "pw").await;
+
+        body_json(
+            app.clone()
+                .oneshot(json_request(
+                    "PUT",
+                    "/api/config",
+                    json!({"message_prefix": "^!$", "global_sleep_timeout": 90}),
+                    Some(&cookie),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        let v = body_json(
+            app.oneshot(get("/api/config", Some(&cookie)))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(v["message_prefix"], json!("^!$"));
+        assert_eq!(v["global_sleep_timeout"], json!(90));
+    }
+
+    #[tokio::test]
+    async fn config_get_currently_echoes_the_plaintext_webui_password() {
+        // ⚠ 行为锁定（known defect），不是期望行为。
+        // api_config 是 `Json(state.store.get())`，而 WebUIConfig.password
+        // 没有任何 serde 跳过（config/mod.rs），所以已登录客户端调
+        // GET /api/config 会拿回**明文** WebUI 口令。
+        // 因为「REST 形状兼容」是 AGENTS.md 的硬约束，改它属于行为变更，
+        // 已单独上报待决，不在测试阶段顺手改。
+        // 将来实现脱敏时这条断言必须变红：请届时把它改成断言「不含明文」，
+        // 并同步修订 doc-test-matrix.md §十一 里「WebUI 字段脱敏」那条断言。
+        let (server, _dir) = test_server("pw").await;
+        let app = server.router();
+        let cookie = login(&app, "pw").await;
+        let v = body_json(
+            app.oneshot(get("/api/config", Some(&cookie)))
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(
+            v["webui"]["password"],
+            json!("pw"),
+            "当前实现会把明文口令原样回吐"
+        );
+    }
+
+    // ---------- GET /api/plugin-env ----------
+
+    #[tokio::test]
+    async fn plugin_env_get_wraps_map_under_plugin_env_key() {
+        let (server, _dir) = test_server("pw").await;
+        let app = server.router();
+        let cookie = login(&app, "pw").await;
+        let res = app
+            .oneshot(get("/api/plugin-env", Some(&cookie)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let v = body_json(res).await;
+        // 即使一个变量都没有，也必须包在 plugin_env 下且给对象（不是 null / 不是裸 map），
+        // 前端是 `data.plugin_env` 直接 Object.entries 的。
+        assert_eq!(v, json!({"plugin_env": {}}));
+    }
+
+    #[tokio::test]
+    async fn plugin_env_get_returns_what_put_stored() {
+        let (server, _dir) = test_server("pw").await;
+        let app = server.router();
+        let cookie = login(&app, "pw").await;
+
+        let put = body_json(
+            app.clone()
+                .oneshot(json_request(
+                    "PUT",
+                    "/api/plugin-env",
+                    json!({"plugin_env": {"TOKEN": "abc", "DEBUG": "1"}}),
+                    Some(&cookie),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(put["ok"], json!(true));
+
+        let got = body_json(
+            app.oneshot(get("/api/plugin-env", Some(&cookie)))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            got["plugin_env"],
+            json!({"TOKEN": "abc", "DEBUG": "1"}),
+            "GET 必须回吐 PUT 存进去的同一份映射"
+        );
+        // 两个响应的 plugin_env 值必须逐字节一致；整体形状则刻意不同：
+        // 写响应额外带 ok，读响应只有 plugin_env（前端两套代码分别取用）。
+        assert_eq!(got["plugin_env"], put["plugin_env"]);
+        assert_eq!(got.as_object().expect("GET 响应应是对象").len(), 1);
+        assert_eq!(put["ok"], json!(true));
+    }
+
+    // ---------- apply_config_patch_side_effects ----------
+
+    #[tokio::test]
+    async fn side_effects_are_noop_when_nothing_relevant_changed() {
+        let (server, _dir) = test_server("pw").await;
+        let cfg = server.inner.store.get();
+
+        apply_config_patch_side_effects(&server.inner, &cfg, &cfg)
+            .await
+            .expect("配置没变不该有任何副作用，更不该报错");
+        assert!(
+            !server.inner.trigger.is_enabled(),
+            "无变化时不该把 trigger recorder 打开"
+        );
+        assert!(
+            server.inner.chatlog.is_none(),
+            "test_server 的装配刻意不带 chatlog，用于验证 None 分支"
+        );
+    }
+
+    #[tokio::test]
+    async fn side_effects_skip_chatlog_when_it_is_not_configured() {
+        // 没接 chatlog 的装配（纯 trigger/最小部署）改了 chat_log.database_uri
+        // 必须安静跳过，而不是 panic 或报错。
+        let (server, _dir) = test_server("pw").await;
+        let prev = server.inner.store.get();
+        let mut next = prev.clone();
+        next.chat_log.database_uri = "postgres://127.0.0.1:1/na".into();
+
+        apply_config_patch_side_effects(&server.inner, &prev, &next)
+            .await
+            .expect("chatlog 未配置时必须跳过");
+    }
+
+    #[tokio::test]
+    async fn side_effects_tolerate_a_failing_chatlog_reconnect() {
+        // chatlog 重连失败只该记日志：保存配置是用户动作，不能因为 DB 连不上
+        // 就返回 500 让用户以为没存上。
+        //
+        // DSN 刻意用「解析阶段就报错」的假串而不是 postgres://127.0.0.1:1/x：
+        // 后者要走 sqlx 默认 30s connect timeout（这条测试会把整个 --lib 拖慢 30 秒），
+        // 而生产代码走的是同一条 `connect()` 失败分支，失败原因不影响被锁的契约。
+        let (server, _dir, chat) = test_server_with_chatlog("pw").await;
+        let prev = server.inner.store.get();
+        let mut next = prev.clone();
+        next.chat_log.database_uri = "not-a-valid-postgres-dsn".into();
+
+        apply_config_patch_side_effects(&server.inner, &prev, &next)
+            .await
+            .expect("连不上库不该让保存配置失败");
+        // 连接失败后不能留下半个 writer：事件进来应被安全丢弃而不是 panic。
+        chat.handle_event(&json!({"post_type": "message", "message_type": "group"}));
+    }
+
+    #[tokio::test]
+    async fn side_effects_apply_trigger_log_enable_and_disable() {
+        // trigger_log 那五个字段任一变化都会触发 reconnect；开关是唯一外部可观测的
+        // 结果（is_enabled），用它证明 side effect 真的把配置推到了 recorder。
+        let (server, _dir) = test_server("pw").await;
+        let prev = server.inner.store.get();
+        assert!(!server.inner.trigger.is_enabled());
+
+        let mut on = prev.clone();
+        on.trigger_log.enabled = true;
+        apply_config_patch_side_effects(&server.inner, &prev, &on)
+            .await
+            .expect("空 uri 下启用只该记日志");
+        assert!(
+            server.inner.trigger.is_enabled(),
+            "enabled 变化必须重连并把开关落到 recorder"
+        );
+
+        let mut off = on.clone();
+        off.trigger_log.enabled = false;
+        apply_config_patch_side_effects(&server.inner, &on, &off)
+            .await
+            .expect("关闭 trigger_log 不该报错");
+        assert!(!server.inner.trigger.is_enabled(), "关掉也必须同步下去");
+    }
+
+    #[tokio::test]
+    async fn config_put_with_trigger_log_change_still_returns_200_without_a_database() {
+        // 端到端版：无数据库部署里保存触发日志设置不能变 500。
+        let (server, _dir) = test_server("pw").await;
+        let app = server.router();
+        let cookie = login(&app, "pw").await;
+
+        let res = app
+            .oneshot(json_request(
+                "PUT",
+                "/api/config",
+                json!({"trigger_log": {"enabled": true, "queue_size": 7}}),
+                Some(&cookie),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let v = body_json(res).await;
+        assert_eq!(v["trigger_log"]["enabled"], json!(true));
+        assert_eq!(v["trigger_log"]["queue_size"], json!(7));
+        assert!(
+            server.inner.trigger.is_enabled(),
+            "side effect 必须真的执行"
+        );
+        assert!(server.inner.store.get().trigger_log.enabled);
+    }
+
+    #[tokio::test]
+    async fn config_put_rejects_an_invalid_global_access_patch_without_persisting() {
+        // apply_config_patch 对 global_access 做类型校验：坏类型必须 400 且不落盘。
+        let (server, _dir) = test_server("pw").await;
+        let app = server.router();
+        let cookie = login(&app, "pw").await;
+
+        let res = app
+            .clone()
+            .oneshot(json_request(
+                "PUT",
+                "/api/config",
+                json!({"global_access": {"whitelist_users": "not-an-array"}}),
+                Some(&cookie),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            body_json(res).await["error"]
+                .as_str()
+                .expect("error 必须是字符串")
+                .contains("invalid global_access"),
+        );
+        assert!(
+            server
+                .inner
+                .store
+                .get()
+                .global_access
+                .whitelist_users
+                .is_empty(),
+            "被拒绝的补丁不能部分落盘"
+        );
+    }
+
+    #[tokio::test]
+    async fn config_put_applies_global_access_and_echoes_it_back() {
+        let (server, _dir) = test_server("pw").await;
+        let app = server.router();
+        let cookie = login(&app, "pw").await;
+
+        let res = app
+            .clone()
+            .oneshot(json_request(
+                "PUT",
+                "/api/config",
+                json!({"global_access": {"whitelist_users": [111], "blacklist_groups": [222]}}),
+                Some(&cookie),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let v = body_json(res).await;
+        assert_eq!(v["global_access"]["whitelist_users"], json!([111]));
+        assert_eq!(v["global_access"]["blacklist_groups"], json!([222]));
+        assert_eq!(
+            server.inner.store.get().global_access.whitelist_users,
+            vec![111],
+            "响应里的值必须就是落盘的值"
+        );
     }
 }
