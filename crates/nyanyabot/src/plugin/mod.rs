@@ -349,4 +349,204 @@ mod tests {
             "entries 必须交出同一个实例，否则调用方会绕过已加载的插件"
         );
     }
+
+    #[tokio::test]
+    async fn entries_also_hands_out_copies_not_the_stored_descriptor() {
+        // `get()` 有防御性拷贝（另有一条测试钉着），`entries()` 走的是同一套
+        // `.clone()`。entries 是 WebUI/状态面板的取数路径，若哪天改成直接交出
+        // `&Descriptor`，展示层就能改写注册表。
+        let m = Manager::new();
+        m.register(Arc::new(Dummy), desc("cp")).await.expect("注册");
+        {
+            let mut ents = m.entries().await;
+            ents[0].1.name = "MUTATED".into();
+        }
+        let (_, stored) = m.get("cp").await.expect("get");
+        assert_eq!(stored.name, "CP", "改 entries 的副本不得影响表内数据");
+        assert_eq!(m.entries().await[0].1.name, "CP", "再取一次必须仍是原值");
+    }
+
+    #[tokio::test]
+    async fn entries_covers_exactly_the_registered_set_though_it_is_unsorted() {
+        // list() 与 plugin_ids() 都排过序；`entries()` 是唯一**没有**排序保证的
+        // 视图（直接 `.iter()` HashMap）。所以这里只能锁「集合相等」，
+        // 并明确写下：需要顺序的调用方必须自己 sort，或者改用 list()。
+        let m = Manager::new();
+        for id in ["zeta", "alpha", "Mid", "beta", "0"] {
+            m.register(Arc::new(Dummy), desc(id)).await.expect("注册");
+        }
+        let mut via_entries: Vec<String> =
+            m.entries().await.into_iter().map(|(id, _, _)| id).collect();
+        let mut via_ids = m.plugin_ids().await;
+        via_entries.sort();
+        via_ids.sort();
+        assert_eq!(via_entries, via_ids, "两个视图必须描述同一个集合");
+        assert_eq!(
+            via_entries,
+            vec!["0", "Mid", "alpha", "beta", "zeta"],
+            "entries 不得漏项或多项"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn eight_concurrent_registrations_of_one_id_yield_exactly_one_entry() {
+        // `register` 在**同一次写锁持有期**内完成 contains_key + insert。
+        // 若有人把它拆成 `if get(id).await.is_some() { bail } ; insert(...)`，
+        // 两次并发注册就会都通过检查，后写的那份会**悄悄替换掉已加载插件的句柄**
+        // ——表现为插件莫名重启或旧实例仍在收事件。
+        // 用多线程 runtime + spawn 制造真实交错；断言的是「任何交错下都必须成立」
+        // 的后件，因此这条不是靠时序赌运气。
+        const RACERS: usize = 8;
+        let m = Manager::new();
+        let mut handles = Vec::new();
+        let mut plugins: Vec<Arc<dyn Plugin>> = Vec::new();
+        for i in 0..RACERS {
+            let m = Arc::clone(&m);
+            let p: Arc<dyn Plugin> = Arc::new(Dummy);
+            plugins.push(Arc::clone(&p));
+            handles.push(tokio::spawn(async move {
+                // version 当作身份标记，用来辨认到底是哪一次注册留了下来
+                let d = Descriptor {
+                    version: format!("v{i}"),
+                    ..desc("race")
+                };
+                m.register(p, d).await.map(|_| i)
+            }));
+        }
+
+        let mut winners: Vec<usize> = Vec::new();
+        let mut losers = 0usize;
+        for h in handles {
+            match h.await.expect("任务不应 panic") {
+                Ok(i) => winners.push(i),
+                Err(err) => {
+                    assert_eq!(
+                        err.to_string(),
+                        "plugin already registered: race",
+                        "败者要拿到点名冲突 id 的错误，而不是泛泛的失败"
+                    );
+                    losers += 1;
+                }
+            }
+        }
+        assert_eq!(winners.len(), 1, "{RACERS} 次并发注册必须恰好一个成功");
+        assert_eq!(losers, RACERS - 1);
+        assert_eq!(m.list().await.len(), 1, "表里不得出现第二条");
+
+        let (stored, d) = m.get("race").await.expect("获胜条目必须可寻址");
+        let winner = winners[0];
+        assert_eq!(
+            d.version,
+            format!("v{winner}"),
+            "留下的描述符必须来自获胜那次注册，败者不得覆盖"
+        );
+        assert!(
+            Arc::ptr_eq(&stored, &plugins[winner]),
+            "句柄必须与获胜者一致：描述符是 A 而句柄是 B 就是撕裂写"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_descriptor_does_not_rekey_the_map_when_the_id_differs() {
+        // 现状（按实现锁定）：`update_descriptor` 按 key 找到条目后**整份替换**
+        // Descriptor，却不校验新 descriptor.plugin_id 是否还等于这个 key。
+        // 于是表里会出现 key="u" / plugin_id="other" 的错配条目，三个视图互相矛盾：
+        //   list()        → 展示 "other"
+        //   plugin_ids()  → 仍是 "u"
+        //   get("other")  → None（照展示出来的 id 去调用直接查无此人）
+        // 而调用方正是插件自己（configure 后回报新描述符），一个笔误就永久留下
+        // 一条「看得见、调不动、还用 key 才能删」的条目。
+        // 见交付报告：需要生产码补一道 id 一致性校验；本测试先钉住后果。
+        let m = Manager::new();
+        m.register(Arc::new(Dummy), desc("u")).await.expect("注册");
+        m.update_descriptor("u", desc("other")).await;
+
+        let listed: Vec<String> = m.list().await.into_iter().map(|d| d.plugin_id).collect();
+        assert_eq!(
+            listed,
+            vec!["other".to_string()],
+            "list 展示的是描述符里的新 id"
+        );
+        assert_eq!(
+            m.plugin_ids().await,
+            vec!["u".to_string()],
+            "plugin_ids 用的是 map 的 key，与 list 矛盾"
+        );
+        assert!(
+            m.get("other").await.is_none(),
+            "按 WebUI 显示出来的 id 反而取不到插件"
+        );
+        let (_, stored) = m.get("u").await.expect("按 key 仍能取到");
+        assert_eq!(stored.plugin_id, "other", "取到的描述符与 key 已经错配");
+        assert!(
+            m.unregister("other").await.is_none(),
+            "用展示出来的 id 注销不掉——这条只能靠 key 清走"
+        );
+        assert!(m.unregister("u").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn unregistering_one_plugin_never_disturbs_the_others() {
+        // 爆炸半径：unregister 走的是 `remove(key)`，但真正危险的重构版本会
+        // 「先 rebuild 整张表再换进去」。这里锁住同表另一只插件的可见性与身份。
+        let m = Manager::new();
+        let keep: Arc<dyn Plugin> = Arc::new(Dummy);
+        let doomed: Arc<dyn Plugin> = Arc::new(Dummy);
+        m.register(Arc::clone(&keep), desc("a"))
+            .await
+            .expect("注册 a");
+        m.register(Arc::clone(&doomed), desc("b"))
+            .await
+            .expect("注册 b");
+
+        let back = m.unregister("b").await.expect("注销应返回原句柄");
+        assert!(Arc::ptr_eq(&back, &doomed), "交还的必须是被注销的那个实例");
+        assert_eq!(m.plugin_ids().await, vec!["a".to_string()], "只剩 a");
+
+        let (a, d) = m.get("a").await.expect("a 必须仍可寻址");
+        assert!(Arc::ptr_eq(&a, &keep), "a 的句柄不得被换成新实例");
+        assert_eq!(d.plugin_id, "a");
+    }
+
+    #[tokio::test]
+    async fn a_handle_handed_back_by_unregister_is_still_callable() {
+        // 热重载流程是 unregister → shutdown() → drop。若交回来的只是个断开的壳，
+        // 插件永远收不到关停通知，子进程/句柄就泄漏在宿主的生命周期之外。
+        let m = Manager::new();
+        let p: Arc<dyn Plugin> = Arc::new(Dummy);
+        m.register(Arc::clone(&p), desc("hot")).await.expect("注册");
+        let back = m.unregister("hot").await.expect("注销应返回句柄");
+        assert_eq!(
+            back.status().await.expect("注销后仍可查询状态"),
+            "OK",
+            "句柄必须还能正常 RPC"
+        );
+        back.shutdown().await.expect("关停必须可调用");
+        assert!(Arc::ptr_eq(&back, &p), "交还的必须还是同一个实例");
+        assert!(m.list().await.is_empty(), "注销不得留下残影");
+    }
+
+    #[tokio::test]
+    async fn two_managers_do_not_share_one_registry() {
+        // 现在隔离靠的是「表挂在实例字段上」。若有人为了做全局插件表把它换成
+        // `static`/`OnceLock`，第二个 Manager 会直接看到第一个的插件——
+        // 测试用两只 Manager 互查对方断言不可见。
+        let a = Manager::new();
+        let b = Manager::new();
+        a.register(Arc::new(Dummy), desc("only-a"))
+            .await
+            .expect("a 注册");
+        assert_eq!(
+            b.plugin_ids().await,
+            Vec::<String>::new(),
+            "b 不得看到 a 的插件"
+        );
+        assert!(b.get("only-a").await.is_none());
+
+        b.register(Arc::new(Dummy), desc("only-b"))
+            .await
+            .expect("b 注册");
+        assert_eq!(a.plugin_ids().await, vec!["only-a".to_string()]);
+        assert_eq!(b.plugin_ids().await, vec!["only-b".to_string()]);
+    }
 }

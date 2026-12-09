@@ -25,10 +25,14 @@
 mod fake_im;
 mod host;
 mod rig;
+mod scenario_concurrent_fanout;
 mod scenario_connect;
 mod scenario_edge;
+mod scenario_event_routing;
 mod scenario_events;
+mod scenario_fault_isolation;
 mod scenario_host_api;
+mod scenario_host_call_surface;
 mod scenario_lifecycle;
 mod scenario_messages;
 mod scenario_persist;
@@ -635,5 +639,77 @@ async fn scenario_native_escape() {
     if let Err(e) = serial(scenario_host_api::native_escape()).await {
         eprintln!("\n[scenario_native_escape] 失败：{e:#}");
         panic!("native: 逃生门场景失败：{e:#}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Group N: upstream faults on an already-healthy adapter must degrade (and stay
+// inside that adapter). See scenario_fault_isolation.rs.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_satori_fault_isolated_from_onebot() {
+    if let Err(e) = serial(scenario_fault_isolation::satori_fault_isolation()).await {
+        eprintln!("\n[scenario_satori_fault_isolated_from_onebot] 失败：{e:#}");
+        panic!("Satori 上游故障隔离场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_milky_upstream_fault_degrades() {
+    if let Err(e) = serial(scenario_fault_isolation::milky_fault_degrades()).await {
+        eprintln!("\n[scenario_milky_upstream_fault_degrades] 失败：{e:#}");
+        panic!("Milky 上游故障退化场景失败：{e:#}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Group P: host API call surface -- routing refusals and failure fidelity as
+// one plugin actually sees them. See scenario_host_call_surface.rs.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_host_call_errors_reach_plugin_verbatim() {
+    let r = serial(scenario_host_call_surface::call_routing_errors()).await;
+    if let Err(e) = r {
+        eprintln!("\n[scenario_host_call_errors_reach_plugin_verbatim] 失败：{e:#}");
+        panic!("宿主调用面错误语义场景失败：{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_ambiguous_self_id_is_refused_not_guessed() {
+    let r = serial(scenario_host_call_surface::ambiguous_self_id_refused()).await;
+    if let Err(e) = r {
+        eprintln!("\n[scenario_ambiguous_self_id_is_refused_not_guessed] 失败：{e:#}");
+        panic!("歧义 self_id 必须被拒绝的场景失败：{e:#}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Group Q: which inbound packets a plugin is allowed to see at all.
+// See scenario_event_routing.rs.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_inbound_event_routing_keys_and_self_id() {
+    let r = serial(scenario_event_routing::event_routing()).await;
+    if let Err(e) = r {
+        eprintln!("\n[scenario_inbound_event_routing_keys_and_self_id] 失败：{e:#}");
+        panic!("入站事件路由场景失败：{e:#}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Group R: a burst of events in one group (completeness + per-message emoji
+// bookkeeping + no starvation). See scenario_concurrent_fanout.rs.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_concurrent_events_and_reaction_fanout() {
+    let r = serial(scenario_concurrent_fanout::concurrent_fanout()).await;
+    if let Err(e) = r {
+        eprintln!("\n[scenario_concurrent_events_and_reaction_fanout] 失败：{e:#}");
+        panic!("并发事件与表情场景失败：{e:#}");
     }
 }

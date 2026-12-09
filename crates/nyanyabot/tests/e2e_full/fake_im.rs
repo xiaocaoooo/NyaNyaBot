@@ -23,6 +23,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
+use axum::response::IntoResponse as _;
 use axum::routing::{get, post};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -45,6 +46,39 @@ pub struct ImRecord {
     pub send_params: Vec<Value>,
 }
 
+/// One queued upstream business failure (transport stays healthy).
+///
+/// `remaining` lets a scenario fail the same action N times without touching
+/// anything that comes after it.
+#[derive(Debug, Clone)]
+struct InjectedFailure {
+    action: String,
+    retcode: i64,
+    msg: String,
+    remaining: usize,
+}
+
+/// Pop one queued failure for `action`, if any is left.
+///
+/// Matching is on the exact action name: a scenario that injects a failure for
+/// `send_group_msg` must not accidentally break `get_login_info` and turn an
+/// unrelated assertion into a false red.
+fn take_injected_failure(
+    queue: &Arc<Mutex<Vec<InjectedFailure>>>,
+    action: &str,
+) -> Option<(i64, String)> {
+    let mut q = queue.lock().unwrap();
+    let idx = q
+        .iter()
+        .position(|f| f.action == action && f.remaining > 0)?;
+    q[idx].remaining -= 1;
+    let hit = (q[idx].retcode, q[idx].msg.clone());
+    if q[idx].remaining == 0 {
+        q.remove(idx);
+    }
+    Some(hit)
+}
+
 /// 模拟器的观测句柄：测试拿它断言「宿主/插件最终对 IM 做了什么」。
 #[derive(Clone)]
 pub struct ImHandle {
@@ -60,12 +94,29 @@ pub struct ImHandle {
     /// 平台人格：get_version_info 应答时用的 app_name（默认 "FakeIM"）。
     /// 5 平台人格场景用它模拟 NapCat/Lagrange 等各家的版本指纹。
     pub persona_app_name: Arc<Mutex<String>>,
+    /// Queued upstream business failures (see [`ImHandle::fail_next_actions`]).
+    failures: Arc<Mutex<Vec<InjectedFailure>>>,
 }
 
 impl ImHandle {
     /// 换上平台人格：后续 get_version_info 的应答 app_name 换成指定平台。
     pub fn set_persona_app_name(&self, name: &str) {
         *self.persona_app_name.lock().unwrap() = name.to_string();
+    }
+
+    /// 让接下来 `times` 次 `<action>` 调用返回**业务失败**（transport 仍然健康）。
+    ///
+    /// 真实 IM 会在链路正常的情况下对单个 action 报 `retcode != 0`（未登录、
+    /// 参数非法、目标不存在）。宿主的契约是把它**原样**透出成
+    /// `status="failed"` 的结构化应答，而不是退化成传输层 `Err`——
+    /// 本方法就是这个契约的注入面。
+    pub fn fail_next_actions(&self, action: &str, retcode: i64, msg: &str, times: usize) {
+        self.failures.lock().unwrap().push(InjectedFailure {
+            action: action.to_string(),
+            retcode,
+            msg: msg.to_string(),
+            remaining: times,
+        });
     }
 
     pub fn record_snapshot(&self) -> ImRecord {
@@ -94,6 +145,7 @@ impl ImHandle {
             forward_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             forward_event_tx: Arc::new(Mutex::new(None)),
             persona_app_name: Arc::new(Mutex::new("FakeIM".to_string())),
+            failures: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -108,6 +160,7 @@ impl ImHandle {
             forward_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             forward_event_tx: Arc::new(Mutex::new(None)),
             persona_app_name: Arc::new(Mutex::new("FakeIM".to_string())),
+            failures: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -126,6 +179,80 @@ impl ImHandle {
             .map_err(|e| anyhow::anyhow!("broadcast send: {e}"))?;
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// 中途故障注入：协议端的 HTTP 面（畸形/失败响应，不是起机就坏）
+// ---------------------------------------------------------------------------
+
+/// HTTP 面的故障开关，**实例级**（每个 `serve_*` 一个）。
+///
+/// 为什么需要它：`protocols.<x>.endpoint` 在起机时就写死了，指向死端口只能验
+/// 「一开始就连不上」；真实故障是跑着跑着协议端开始返回网关页 / 5xx / 401，
+/// 而宿主必须**退化**（结构化失败）而不是 panic、挂死或把另一条协议链路带崩。
+/// 场景据此在链路已就绪之后再切换应答形态。
+///
+/// 两个协议模拟器共用同一张表，这样它们归一化结果的差异（milky 用负 retcode、
+/// satori 用 HTTP 码原值）可证明是**宿主的契约差异**，而非模拟器实现差异。
+#[derive(Clone, Default)]
+pub struct Chaos(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Chaos {
+    /// 正常应答。
+    pub const OFF: usize = 0;
+    /// 500 + 非 JSON 文本（上游崩溃 / 反代错误页）。
+    pub const SERVER_ERROR: usize = 1;
+    /// 200 + 根本不是 JSON 的响应体（被门户/CDN 劫持）。
+    pub const NOT_JSON: usize = 2;
+    /// 401（token 被上游拒了）。
+    pub const UNAUTHORIZED: usize = 3;
+
+    pub fn set(&self, mode: usize) {
+        self.0.store(mode, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn mode(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// 故障态下协议端该怎么答；[`Chaos::OFF`] 时返回 `None`（走正常人格）。
+///
+/// 与正常人格一样**先记账再答**：断言「上游确实被联系过、只是答得烂」才有依据。
+fn chaos_answer(
+    chaos: &Chaos,
+    handle: &ImHandle,
+    action: &str,
+    params: Value,
+) -> Option<(axum::http::StatusCode, String)> {
+    let mode = chaos.mode();
+    if mode == Chaos::OFF {
+        return None;
+    }
+    handle.record.lock().unwrap().calls.push(ActionCall {
+        action: action.to_string(),
+        params,
+        echo: Value::Null,
+    });
+    let (status, body) = match mode {
+        m if m == Chaos::SERVER_ERROR => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "E2E-CHAOS-500 upstream exploded".to_string(),
+        ),
+        m if m == Chaos::NOT_JSON => (
+            axum::http::StatusCode::OK,
+            "<html>E2E-CHAOS-NOT-JSON gateway page</html>".to_string(),
+        ),
+        m if m == Chaos::UNAUTHORIZED => (
+            axum::http::StatusCode::UNAUTHORIZED,
+            "E2E-CHAOS-401 token rejected".to_string(),
+        ),
+        other => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("E2E-CHAOS-UNKNOWN mode {other}"),
+        ),
+    };
+    Some((status, body))
 }
 
 // ---------------------------------------------------------------------------
@@ -154,6 +281,19 @@ pub fn persona_dispatch(msg: Value, handle: &ImHandle) -> Value {
         params: msg.get("params").cloned().unwrap_or(json!({})),
         echo: echo.clone(),
     });
+
+    // Injected upstream business failure: the call is recorded (the upstream was
+    // genuinely contacted) but answered with a non-zero retcode.
+    if let Some((failed_retcode, failed_msg)) = take_injected_failure(&handle.failures, &action) {
+        return json!({
+            "status": "failed",
+            "retcode": failed_retcode,
+            "msg": failed_msg,
+            "wording": failed_msg,
+            "data": Value::Null,
+            "echo": echo,
+        });
+    }
 
     let retcode = 0;
     let data: Value = match action.as_str() {
@@ -392,6 +532,7 @@ impl ReverseWsClient {
             forward_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             forward_event_tx: Arc::new(Mutex::new(None)),
             persona_app_name: Arc::new(Mutex::new("FakeIM".to_string())),
+            failures: Arc::new(Mutex::new(Vec::new())),
         };
         let (inbox_tx, inbox) = mpsc::channel(64);
         Ok(Self {
@@ -606,6 +747,8 @@ impl RevWsLink {
 pub struct MilkyFake {
     pub port: u16,
     pub handle: ImHandle,
+    /// HTTP 面的中途故障开关（见 [`Chaos`]）。
+    pub chaos: Chaos,
     clients: Arc<std::sync::atomic::AtomicUsize>,
     event_tx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Value>>>>,
 }
@@ -614,6 +757,7 @@ pub async fn serve_milky(self_id: i64) -> anyhow::Result<Arc<MilkyFake>> {
     let handle = ImHandle::for_reverse(self_id);
     let port = crate::alloc_port();
     let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let chaos = Chaos::default();
     let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let event_tx = Arc::new(Mutex::new(Some(ev_tx)));
     // receiver 放在 Mutex 里，/event upgrade 时 take（宿主只有一个连接）
@@ -659,6 +803,7 @@ pub async fn serve_milky(self_id: i64) -> anyhow::Result<Arc<MilkyFake>> {
     );
 
     let api_handle = handle.clone();
+    let api_chaos = chaos.clone();
     let api_router = axum::Router::new()
         .route(
             "/{*method}",
@@ -667,9 +812,14 @@ pub async fn serve_milky(self_id: i64) -> anyhow::Result<Arc<MilkyFake>> {
                       axum::extract::Path(method): axum::extract::Path<String>,
                       body: axum::body::Bytes| async move {
                     let params: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                    if let Some((status, text)) =
+                        chaos_answer(&api_chaos, &h, &method, params.clone())
+                    {
+                        return (status, text).into_response();
+                    }
                     let msg = json!({"action": method, "params": params});
                     let reply = persona_dispatch(msg, &h);
-                    axum::response::Json(reply)
+                    axum::response::Json(reply).into_response()
                 },
             ),
         )
@@ -684,6 +834,7 @@ pub async fn serve_milky(self_id: i64) -> anyhow::Result<Arc<MilkyFake>> {
     Ok(Arc::new(MilkyFake {
         port,
         handle,
+        chaos,
         clients,
         event_tx,
     }))
@@ -754,6 +905,8 @@ pub mod milky_ev {
 pub struct SatoriFake {
     pub port: u16,
     pub handle: ImHandle,
+    /// HTTP 面的中途故障开关（见 [`Chaos`]）。
+    pub chaos: Chaos,
     clients: Arc<std::sync::atomic::AtomicUsize>,
     event_tx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Value>>>>,
 }
@@ -762,12 +915,14 @@ pub async fn serve_satori(self_id: i64) -> anyhow::Result<Arc<SatoriFake>> {
     let handle = ImHandle::for_reverse(self_id);
     let port = crate::alloc_port();
     let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let chaos = Chaos::default();
     let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let event_tx = Arc::new(Mutex::new(Some(ev_tx)));
     let ev_rx_holder = Arc::new(tokio::sync::Mutex::new(Some(ev_rx)));
 
     let ws_clients = clients.clone();
     let rx_holder = ev_rx_holder.clone();
+    let satori_chaos = chaos.clone();
 
     let router = axum::Router::new().route(
         "/v1/events",
@@ -849,9 +1004,14 @@ pub async fn serve_satori(self_id: i64) -> anyhow::Result<Arc<SatoriFake>> {
              axum::extract::Path(method): axum::extract::Path<String>,
              body: axum::body::Bytes| async move {
                 let params: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                if let Some((status, text)) =
+                    chaos_answer(&satori_chaos, &h, &method, params.clone())
+                {
+                    return (status, text).into_response();
+                }
                 let msg = json!({"action": method, "params": params});
                 let reply = persona_dispatch(msg, &h);
-                axum::response::Json(reply)
+                axum::response::Json(reply).into_response()
             },
         ),
     )
@@ -864,6 +1024,7 @@ pub async fn serve_satori(self_id: i64) -> anyhow::Result<Arc<SatoriFake>> {
     Ok(Arc::new(SatoriFake {
         port,
         handle,
+        chaos,
         clients,
         event_tx,
     }))
