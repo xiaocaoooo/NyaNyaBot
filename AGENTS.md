@@ -51,3 +51,7 @@ cargo xtask stage
   `FMT_CHURN_OK="<files>"` so it always leaves a record.
 - Known limit: reorder-style rustfmt changes (item reordering) survive `-w` and are not
   flagged by this check.
+- **Don't over-trust the CI wiring**: the check only runs when a base ref resolves.
+  `actions/checkout@v4` defaults to `fetch-depth: 1`, so on PR runs the base ref often can't
+  be resolved and the gate exits `2` (= skipped with a log line), not `1`. Until
+  `fetch-depth: 0` is set, treat this as a **local/pre-push** guard and keep doing it by hand.
