@@ -112,12 +112,16 @@ log "── [3/4] 宿主 cargo test --workspace（单元 + 集成 e2e；不含 e
 #
 # 场景数**必须现场计算**，不许写死：这个文案已经漂过两次
 # （文档写 19 时实际 25，实际涨到 28 时脚本还写着 25）。说谎的计数比没有计数更糟。
-E2E_MAIN="$HOST_DIR/crates/nyanyabot/tests/e2e_full/main.rs"
-if [[ -f "$E2E_MAIN" ]]; then
-    SCENARIO_COUNT=$(grep -c '^async fn scenario_' "$E2E_MAIN" || true)
+E2E_MAIN_DIR="$HOST_DIR/crates/nyanyabot/tests/e2e_full"
+E2E_MAIN="$E2E_MAIN_DIR/main.rs"
+# 场景**不只在 main.rs**：本目录已分裂成 main.rs（26 个）+ scenario_*.rs（2 个），
+# 只 grep main.rs 会少算，日志就会说出「28 场景」这种假话——而消除假话正是本段存在的原因。
+# 故按整个目录统计（-h 去掉文件名前缀，避免同一路径被算两次）。
+if [[ -d "$E2E_MAIN_DIR" ]]; then
+    SCENARIO_COUNT=$(grep -rh '^async fn scenario_' "$E2E_MAIN_DIR" --include='*.rs' | wc -l | tr -d ' ')
 else
     SCENARIO_COUNT=0
-    log "警告：未找到 $E2E_MAIN，场景计数按 0 处理"
+    log "警告：未找到 $E2E_MAIN_DIR，场景计数按 0 处理"
 fi
 cd "$HOST_DIR"
 set +e
@@ -136,7 +140,7 @@ log "宿主全部通过：$PASSED 个测试（含集成 e2e）"
 # 串行锁内部保证（约 35-60s）；PG 落库场景读 $NYANYABOT_TEST_DATABASE_URI，
 # 不可达时优雅跳过（CI 有 Postgres service 时真跑）。
 log "── [3.5/4] 生产环境黑盒 E2E（e2e_full：$SCENARIO_COUNT 场景）"
-[[ $SCENARIO_COUNT -gt 0 ]] || fail "e2e_full 场景数为 0：要么测试文件丢失，要么 main.rs 结构变了导致计数失效"
+[[ $SCENARIO_COUNT -gt 0 ]] || fail "e2e_full 场景数为 0：要么测试文件丢失，要么 e2e_full 目录结构变了导致计数失效"
 # 预热构建全部场景二进制——**关键**：场景内 ensure_bin/ensure_external_bin
 # 的冷编译会同步阻塞异步 runtime（cargo build 数十秒），且逐场景重复编译
 # 直接吃光等待预算（ubuntu 实测 4 场景 45s 超时）。这里一次构建完，
