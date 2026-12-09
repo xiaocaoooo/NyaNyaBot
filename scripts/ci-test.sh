@@ -106,9 +106,19 @@ log "clippy 通过（零告警）"
 
 # ---------- 第 3 层：宿主全量测试（单元 + 集成）----------
 log "── [3/4] 宿主 cargo test --workspace（单元 + 集成 e2e；不含 e2e_full 场景）"
-# e2e_full 的 25 个生产场景留到 3.5 层独占跑：它们拉真实宿主/插件进程，
+# e2e_full 的生产场景留到 3.5 层独占跑：它们拉真实宿主/插件进程，
 # 与其余测试并行会在 2 核 runner 上抢 CPU 导致等待超时（实测 6/12 失败）。
 # 所有场景函数名以 scenario_ 开头，--skip 不会误伤（已 grep 验证）。
+#
+# 场景数**必须现场计算**，不许写死：这个文案已经漂过两次
+# （文档写 19 时实际 25，实际涨到 28 时脚本还写着 25）。说谎的计数比没有计数更糟。
+E2E_MAIN="$HOST_DIR/crates/nyanyabot/tests/e2e_full/main.rs"
+if [[ -f "$E2E_MAIN" ]]; then
+    SCENARIO_COUNT=$(grep -c '^async fn scenario_' "$E2E_MAIN" || true)
+else
+    SCENARIO_COUNT=0
+    log "警告：未找到 $E2E_MAIN，场景计数按 0 处理"
+fi
 cd "$HOST_DIR"
 set +e
 TEST_OUTPUT=$("$CARGO" test --workspace -- --skip scenario_)
@@ -125,7 +135,8 @@ log "宿主全部通过：$PASSED 个测试（含集成 e2e）"
 # 真实进程全链路：宿主 + Connect + 插件二进制 + FakeIM 模拟器。
 # 串行锁内部保证（约 35-60s）；PG 落库场景读 $NYANYABOT_TEST_DATABASE_URI，
 # 不可达时优雅跳过（CI 有 Postgres service 时真跑）。
-log "── [3.5/4] 生产环境黑盒 E2E（e2e_full：25 场景）"
+log "── [3.5/4] 生产环境黑盒 E2E（e2e_full：$SCENARIO_COUNT 场景）"
+[[ $SCENARIO_COUNT -gt 0 ]] || fail "e2e_full 场景数为 0：要么测试文件丢失，要么 main.rs 结构变了导致计数失效"
 # 预热构建全部场景二进制——**关键**：场景内 ensure_bin/ensure_external_bin
 # 的冷编译会同步阻塞异步 runtime（cargo build 数十秒），且逐场景重复编译
 # 直接吃光等待预算（ubuntu 实测 4 场景 45s 超时）。这里一次构建完，
@@ -141,7 +152,7 @@ if [[ -z "$CONNECT_DIR" ]]; then
     E2E_SKIP+=(--skip scenario_connect_noise_full_chain --skip scenario_lifecycle_heartbeat_timeout)
 fi
 set +e
-# --test-threads=1：libtest 并发会同时拉 25 份宿主+插件进程（即使场景体
+# --test-threads=1：libtest 并发会同时拉起等量于场景数的宿主+插件进程（即使场景体
 # 有 E2E_SERIAL 串行锁，进程启动本身也并发），2 核 runner 直接资源耗尽。
 E2E_OUTPUT=$("$CARGO" test -p nyanyabot --test e2e_full -- --test-threads=1 ${E2E_SKIP[@]+"${E2E_SKIP[@]}"} 2>&1)
 E2E_STATUS=$?
