@@ -12,7 +12,7 @@
 - `crates/nyanyabot-plugin-echo`
 - `crates/nyanyabot-plugin-configdump` — config-dump 探针（e2e 用）
 - `crates/nyanyabot-plugin-e2eprobe` — e2e 探针插件
-- `crates/nyanyabot-plugin-e2efull` — 全功能探针（25 场景黑盒测试用）
+- `crates/nyanyabot-plugin-e2efull` — 全功能探针（供 `tests/e2e_full` 的黑盒场景拉起；场景数会随补测增长，取实时数量用 `grep -c '^async fn scenario_' crates/nyanyabot/tests/e2e_full/main.rs`，别在文档里写死）
 - `crates/xtask` (`cargo xtask stage`)
 - protocol path dep: `../nyanyabot-proto`
 - connect path dep: `../../../NyaNyaBotConnect`（仓库外 sibling，Milky/Satori/Connect 协议翻译住在该 crate；CI 用 `sed -i` 重接线，本地目录名必须为 `amiahana-milky`）
