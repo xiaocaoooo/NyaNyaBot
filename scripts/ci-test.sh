@@ -55,6 +55,20 @@ log "cargo = $CARGO ($("$CARGO" --version))"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOST_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 CONNECT_DIR="${CONNECT_DIR:-$(cd "$HOST_DIR/.." && pwd)/NyaNyaBotConnect}"
+# CONNECT_DIR 会被**测试进程继承**（e2e_full 用它定位外部仓库），而 cargo 把测试二进制的
+# CWD 设成 crate 根，与本脚本的 CWD 不同 ⇒ 同一个相对路径在两边指向不同位置。
+# 实测后果（本仓库真踩过）：传 CONNECT_DIR=../NyanyaBotConnect 时脚本侧解析成功、
+# 测试侧解析成 crates/NyanyaBotConnect，2 个老场景报「外部仓库不存在：../NyanyaBotConnect」，
+# 于是 CI 与本地对同一份代码给出相反结论。
+# 一律规范成绝对路径再导出；目录不存在时**不向子进程传相对值/空串**（场景侧
+# env::var().ok() 把空串当"有值"，会跳过兄弟目录推断、报出「外部仓库不存在：」这种
+# 后面什么都没有的空路径错误），让它回落到自身的推断逻辑。
+if [[ -d "$CONNECT_DIR" ]]; then
+  CONNECT_DIR="$(cd "$CONNECT_DIR" && pwd)"
+  export CONNECT_DIR
+else
+  export -n CONNECT_DIR 2>/dev/null || true
+fi
 
 [[ -d "$HOST_DIR/crates/nyanyabot" ]] || fail "宿主目录结构异常：$HOST_DIR"
 if [[ ! -d "$CONNECT_DIR/src" ]]; then
