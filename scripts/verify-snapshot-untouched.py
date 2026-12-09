@@ -72,7 +72,10 @@ def normalize(text: str) -> str:
 
 
 def count_tests(text: str) -> int:
-    return len(re.findall(r"#\[(?:tokio::)?test\]", text))
+    # 必须匹配到 `tokio::test` 为止，**不能要求紧跟右方括号**：
+    # `#[tokio::test(start_paused = true)]` 这类带参写法会被 `\]` 模式静默漏掉。
+    # 本仓库真实踩过（一次少算 13 个测试，进度值全线偏低）。
+    return len(re.findall(r"#\[\s*tokio::test\b|#\[\s*test\s*\]", text))
 
 
 def main() -> int:
