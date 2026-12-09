@@ -43,7 +43,10 @@ fn api_request_keeps_fields_when_present() {
         echo: Some("e-1".into()),
     };
     let v = serde_json::to_value(&req).unwrap();
-    assert_eq!(v["params"]["group_id"], 1, "params 必须原样嵌套，不能被扁平化");
+    assert_eq!(
+        v["params"]["group_id"], 1,
+        "params 必须原样嵌套，不能被扁平化"
+    );
     assert_eq!(v["params"]["message"], "hi");
     assert_eq!(v["echo"], "e-1");
 }
@@ -101,7 +104,8 @@ fn api_response_parses_from_empty_object() {
 /// 只有 retcode 的部分响应（很多实现失败时不给 status/msg）。
 #[test]
 fn api_response_parses_partial_payloads() {
-    let resp: ApiResponse = serde_json::from_value(json!({"retcode": 1404})).expect("部分字段必须可解析");
+    let resp: ApiResponse =
+        serde_json::from_value(json!({"retcode": 1404})).expect("部分字段必须可解析");
     assert_eq!(resp.retcode, 1404);
     assert_eq!(resp.status, "", "缺失字段按 Default 补，不得 panic");
 
@@ -115,7 +119,10 @@ fn api_response_parses_partial_payloads() {
     }))
     .expect("全字段必须可解析");
     assert_eq!(resp.retcode, 1400);
-    assert_eq!(resp.wording, "参数错误", "中文 wording 要原样保留（前端直接展示）");
+    assert_eq!(
+        resp.wording, "参数错误",
+        "中文 wording 要原样保留（前端直接展示）"
+    );
     assert_eq!(resp.data["foo"], 1);
     assert_eq!(resp.echo, "e9");
 }
@@ -143,7 +150,10 @@ fn api_response_serializes_all_six_keys() {
     let v = serde_json::to_value(&resp).expect("可序列化");
     let obj = v.as_object().expect("对象");
     for key in ["status", "retcode", "msg", "wording", "data", "echo"] {
-        assert!(obj.contains_key(key), "响应缺键 {key} 会让插件取值 panic，实际键 {obj:?}");
+        assert!(
+            obj.contains_key(key),
+            "响应缺键 {key} 会让插件取值 panic，实际键 {obj:?}"
+        );
     }
     assert_eq!(obj.len(), 6, "不应泄漏额外字段");
 }
@@ -152,9 +162,10 @@ fn api_response_serializes_all_six_keys() {
 /// 那会让插件把失败误判成「成功但结果为空」。
 #[test]
 fn api_response_keeps_null_data_on_failure() {
-    let resp: ApiResponse =
-        serde_json::from_value(json!({"status": "failed", "retcode": 1404, "msg": "no such action"}))
-            .unwrap();
+    let resp: ApiResponse = serde_json::from_value(
+        json!({"status": "failed", "retcode": 1404, "msg": "no such action"}),
+    )
+    .unwrap();
     assert!(
         resp.data.is_null(),
         "失败时 data 必须是 null，不能是空对象或空数组"
@@ -180,7 +191,10 @@ fn event_is_a_passthrough_json_value() {
     let ev: Event = raw.clone();
     assert_eq!(serde_json::to_value(&ev).unwrap(), raw, "事件必须无损往返");
     assert_eq!(ev["sender"]["role"], "admin");
-    assert!(ev.get("future_field_from_new_impl").is_some(), "未知字段不得被丢弃");
+    assert!(
+        ev.get("future_field_from_new_impl").is_some(),
+        "未知字段不得被丢弃"
+    );
 }
 
 // ---------------------------------------------------------------------------

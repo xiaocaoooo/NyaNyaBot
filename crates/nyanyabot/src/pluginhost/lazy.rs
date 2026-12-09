@@ -606,12 +606,7 @@ mod tests {
         assert!(lazy.maybe_sleep());
 
         let res = lazy
-            .handle(
-                "cmd.echo",
-                json!({"post_type": "message"}),
-                None,
-                "trace-1",
-            )
+            .handle("cmd.echo", json!({"post_type": "message"}), None, "trace-1")
             .await
             .expect("handle 必须透传 inner 的成功结果");
         assert!(res.handled);
