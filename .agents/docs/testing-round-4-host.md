@@ -11,21 +11,38 @@ Connect 侧：`../NyanyaBotConnect`（**不是 git 仓库**，靠快照比对）
 
 | 侧 | 基线 | 当前 | 状态 |
 | --- | --- | --- | --- |
-| 宿主 `nyanyabot --lib` | 615 | **722** | 8/8 目标文件写完，子代理 `host-tests-r4` 自验中 |
+| 宿主 `nyanyabot --lib` | 615 | **735**（+120） | 8/8 目标文件写完，子代理 `host-tests-r4` 自验中 |
 | Connect `--lib` | 455 | **530** | **已完全收口**（fmt/clippy/test/零生产改动/宿主牵连编译 全部复跑过） |
 
 宿主本轮覆盖的 8 个文件（基线 → 现在）：
 
 | 文件 | 基线 | 现在 |
 | --- | --- | --- |
-| `onebot/reversews/mod.rs` | 10 | 27（另新建 `reversews/socket_tests.rs`，9 测，已 `#[cfg(test)] mod socket_tests;` 登记） |
+| `onebot/reversews/mod.rs` | 10 | 33（另新建 `reversews/socket_tests.rs`，9 测，已 `#[cfg(test)] mod socket_tests;` 登记） |
 | `reaction/mod.rs` | 6 | 29 |
 | `protocol/milky/response.rs` | 10 | 21 |
 | `protocol/satori/response.rs` | 11 | 26 |
 | `protocol/milky/mod.rs` | 8 | 17 |
-| `onebot/transport.rs` | 11 | 16 |
+| `onebot/transport.rs` | 11 | 22 |
 | `protocol/connect/mod.rs` | 8 | 20 |
 | `app.rs` | 10 | 17 |
+
+### ⚠ 计数口径（本轮踩到，务必照抄正确模式）
+
+数测试注解时**千万不要写** `'#\[tokio::test\]'` —— 它要求紧跟 `]`，会**静默漏掉**
+`#[tokio::test(start_paused = true)]` 这种带参形式。本轮宿主有 **13** 处带参形式，
+导致我一路报出的进度值系统性偏低（曾报 722，真值 735）。
+
+```bash
+# 正确：不要求 ]
+grep -rc '#\[test\]\|#\[tokio::test' crates/nyanyabot/src --include='*.rs' | awk -F: '{s+=$2} END{print s}'
+```
+
+已用**三个独立口径**对齐：`grep`（正确模式）735 = `python` 正则复核 735；
+基线 615 在两种模式下**同值**（第二轮收口时宿主 src 尚无带参 `tokio::test`，
+`start_paused` 是本轮才引入的），故 615 这个基线本身没问题，错的是「现在」值。
+**最终数字以 `cargo test --lib` 输出的 `test result` 为准**，grep 只用于过程中的进度估计。
+
 
 Connect 本轮覆盖：`config.rs`、`bridge/*`、`downstream/onebot_multi.rs` 等（详见
 `NyanyaBotConnect/.agents/docs/testing-round-4-connect.md`）。
@@ -45,7 +62,8 @@ cargo test -p nyanyabot --lib --quiet
 python3 scripts/verify-prod-untouched.py "$PWD"      # 零生产改动（已落库）
 python3 scripts/check-orphan-rs.py crates/nyanyabot crates/nyanyabot-plugin-e2efull ../NyanyaBotConnect \
         --allow src/downstream/satori_translate.rs   # 第 0 层孤儿机检
-# Connect 侧（在该仓库内无参跑）
+# Connect 侧（**无需 cd、无参即可**——快照与当前目录的默认路径已写死在脚本里，
+# 从宿主工作区直接跑也一样；实测 RC=0）
 python3 scripts/verify-snapshot-untouched.py         # 对照 /tmp/nny-connect-pristine 快照
 bash scripts/ci-test.sh                              # 全 4 层
 # 收口后再清缓存（清早了会逼重编）

@@ -110,18 +110,14 @@ log "── [3/4] 宿主 cargo test --workspace（单元 + 集成 e2e；不含 e
 # 与其余测试并行会在 2 核 runner 上抢 CPU 导致等待超时（实测 6/12 失败）。
 # 所有场景函数名以 scenario_ 开头，--skip 不会误伤（已 grep 验证）。
 #
-# 场景数**必须现场计算**，不许写死：这个文案已经漂过两次
-# （文档写 19 时实际 25，实际涨到 28 时脚本还写着 25）。说谎的计数比没有计数更糟。
+# 场景数**必须现场计算、且由 cargo 自己给出**：不许写死，也不许用 grep 数。
+# 本轮在这里连错两次（按 `^async fn scenario_` 数得 30、按测试注解数得 29，真值 28），
+# 原因见本层下方 `--list` 处的注释。说谎的计数比没有计数更糟——而「看起来在现场计算」
+# 的计数最容易骗人，因为它形式上是对的。
 E2E_MAIN_DIR="$HOST_DIR/crates/nyanyabot/tests/e2e_full"
 E2E_MAIN="$E2E_MAIN_DIR/main.rs"
-# 场景**不只在 main.rs**：本目录已分裂成 main.rs（26 个）+ scenario_*.rs（2 个），
-# 只 grep main.rs 会少算，日志就会说出「28 场景」这种假话——而消除假话正是本段存在的原因。
-# 故按整个目录统计（-h 去掉文件名前缀，避免同一路径被算两次）。
-if [[ -d "$E2E_MAIN_DIR" ]]; then
-    SCENARIO_COUNT=$(grep -rh '^async fn scenario_' "$E2E_MAIN_DIR" --include='*.rs' | wc -l | tr -d ' ')
-else
-    SCENARIO_COUNT=0
-    log "警告：未找到 $E2E_MAIN_DIR，场景计数按 0 处理"
+if [[ ! -d "$E2E_MAIN_DIR" ]]; then
+    log "警告：未找到 $E2E_MAIN_DIR，e2e 层将无从运行"
 fi
 cd "$HOST_DIR"
 set +e
@@ -139,8 +135,7 @@ log "宿主全部通过：$PASSED 个测试（含集成 e2e）"
 # 真实进程全链路：宿主 + Connect + 插件二进制 + FakeIM 模拟器。
 # 串行锁内部保证（约 35-60s）；PG 落库场景读 $NYANYABOT_TEST_DATABASE_URI，
 # 不可达时优雅跳过（CI 有 Postgres service 时真跑）。
-log "── [3.5/4] 生产环境黑盒 E2E（e2e_full：$SCENARIO_COUNT 场景）"
-[[ $SCENARIO_COUNT -gt 0 ]] || fail "e2e_full 场景数为 0：要么测试文件丢失，要么 e2e_full 目录结构变了导致计数失效"
+log "── [3.5/4] 生产环境黑盒 E2E（e2e_full）"
 # 预热构建全部场景二进制——**关键**：场景内 ensure_bin/ensure_external_bin
 # 的冷编译会同步阻塞异步 runtime（cargo build 数十秒），且逐场景重复编译
 # 直接吃光等待预算（ubuntu 实测 4 场景 45s 超时）。这里一次构建完，
@@ -150,6 +145,17 @@ if [[ -n "$CONNECT_DIR" ]]; then
 fi
 cd "$HOST_DIR"
 "$CARGO" build -p nyanyabot -p nyanyabot-plugin-echo     -p nyanyabot-plugin-configdump -p nyanyabot-plugin-e2eprobe -p nyanyabot-plugin-e2efull 2>&1 | tail -2 || true
+# 场景数**必须由 cargo 自己列**，不能 grep。本轮在这里连错两次，都是 grep 的结构性缺陷：
+#   ① 数 `^async fn scenario_` 得 30 —— 多算了 scenario_*.rs 里两个**无注解的内部 helper**
+#      （scenario_reversews_pump / scenario_body，main.rs 并不调用它们）
+#   ② 数测试注解得 29 —— 多算了 rig.rs:28 **文档注释里**那句「专用于 main.rs 的
+#      `#[tokio::test]` 入口」
+# 讽刺的是那句注释本身就在警告「别在场景清单里误判」。--list 走的是编译后的真实测试
+# 表，对注释、命名前缀、cfg 屏蔽一律免疫；二进制此处已预热，代价只有几秒。
+# 真值实测 28，与随后 `test result: ok. 28 passed` 逐一对齐。
+SCENARIO_COUNT=$("$CARGO" test -p nyanyabot --test e2e_full -- --list 2>/dev/null | grep -c ': test$')
+log "  e2e_full 场景数（cargo --list 权威口径）：$SCENARIO_COUNT"
+[[ $SCENARIO_COUNT -gt 0 ]] || fail "e2e_full 场景数为 0：要么测试文件丢失，要么 --list 输出格式变了导致计数失效"
 # Connect 缺失时跳过依赖 nyanyabot-connect 二进制的 2 个场景；其余场景都不依赖
 # Connect。**这里刻意不写「其余 N 个」**——场景数一直在涨（19→25→28），写死的数字
 # 必然变成假话；需要精确数就用上面现场算出的 $SCENARIO_COUNT 减去 2。
