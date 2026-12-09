@@ -366,4 +366,382 @@ mod tests {
             Value::Null
         );
     }
+
+    // ==================== 入口边界 ====================
+
+    #[test]
+    fn action_is_trimmed_and_empty_action_passes_through() {
+        let got = shape_onebot_data(" get_login_info ", json!({"user": {"id": "7"}}));
+        assert_eq!(got["user_id"], json!(7));
+        let data = json!({"user": {"id": "7"}});
+        assert_eq!(shape_onebot_data("", data.clone()), data);
+        assert_eq!(shape_onebot_data(" \t ", data.clone()), data);
+    }
+
+    #[test]
+    fn empty_object_is_shaped_into_zeros_not_left_empty() {
+        // 失败保护只认字面 null。`{}` 会被摊成全零的「成功形状」，
+        // 所以调用方判断成败必须看 retcode，不能看 data 是否为空。
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({})),
+            json!({"group_id": 0, "group_name": "", "member_count": 0, "max_member_count": 0})
+        );
+        assert_eq!(
+            shape_onebot_data("get_login_info", json!({})),
+            json!({"user_id": 0, "nickname": ""})
+        );
+        assert_eq!(
+            shape_onebot_data("get_stranger_info", json!({})),
+            json!({"user_id": 0, "nickname": "", "sex": "", "age": 0})
+        );
+        // 列表类：畸形 data 落成空数组，而不是 null 或整个 payload
+        assert_eq!(shape_onebot_data("get_group_list", json!({})), json!([]));
+        assert_eq!(
+            shape_onebot_data("get_group_list", json!({"data": {"id": "1"}})),
+            json!([]),
+            "data 包裹键存在但不是数组 → 空表"
+        );
+        assert_eq!(
+            shape_onebot_data("get_group_member_list", json!("nope")),
+            json!([])
+        );
+    }
+
+    // ==================== id 取值 ====================
+
+    #[test]
+    fn a_present_but_null_id_shadows_the_fallback_key() {
+        // object_id 用的是 find_map：第一个**存在**的键就赢，哪怕它解出空串。
+        // 因此 `{"id": null, "guild_id": "5"}` 得到 0 而不是 5 —— 已知边界，
+        // 实现方如果多吐一个 null 的 id 就会把正确的 guild_id 挡掉。
+        assert_eq!(
+            shape_onebot_data(
+                "get_group_info",
+                json!({"id": Value::Null, "guild_id": "5"})
+            )["group_id"],
+            json!(0)
+        );
+        // id 缺失时才轮到 guild_id
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"guild_id": "5"}))["group_id"],
+            json!(5)
+        );
+        // 数字与字符串 id 等价
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"id": 5}))["group_id"],
+            json!(5)
+        );
+    }
+
+    #[test]
+    fn non_numeric_ids_fold_to_a_stable_non_zero_number() {
+        // Satori 很多平台用字符串 id（如 Discord 雪花），这里折成 i64：
+        // 必须稳定（同一 id 多次调用同值，否则插件缓存会错乱）且非 0（0 是缺失哨兵）。
+        let once = shape_onebot_data("get_group_info", json!({"id": "snow-123"}))["group_id"]
+            .as_i64()
+            .expect("应是数字");
+        let twice = shape_onebot_data("get_group_info", json!({"id": "snow-123"}))["group_id"]
+            .as_i64()
+            .expect("应是数字");
+        assert_eq!(once, twice, "同一字符串 id 必须折叠出同一个数字");
+        assert!(once > 0, "折叠结果必须落在正区间，实际 {once}");
+        assert_ne!(
+            once,
+            shape_onebot_data("get_group_info", json!({"id": "snow-124"}))["group_id"]
+                .as_i64()
+                .expect("应是数字"),
+            "不同字符串 id 不该撞上"
+        );
+        // 空白 id 等价于缺失
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"id": "   "}))["group_id"],
+            json!(0)
+        );
+    }
+
+    // ==================== 不编造字段 ====================
+
+    #[test]
+    fn user_info_never_inherits_sex_or_age_from_the_payload() {
+        // Satori 的 User 没有性别/年龄：即使协议端塞了也不得透传，
+        // 否则不同平台的语义会被当成 OneBot 的权威字段用出去。
+        let got = shape_onebot_data(
+            "get_stranger_info",
+            json!({"id": "8", "name": "n", "sex": "male", "age": 18}),
+        );
+        assert_eq!(got["user_id"], json!(8));
+        assert_eq!(got["nickname"], json!("n"));
+        assert_eq!(got["sex"], json!(""));
+        assert_eq!(got["age"], json!(0));
+        // user_id 只认 id，不认 user_id / self_id 之类的替身
+        let got = shape_onebot_data("get_stranger_info", json!({"user_id": "9"}));
+        assert_eq!(got["user_id"], json!(0));
+    }
+
+    #[test]
+    fn group_name_requires_a_real_string() {
+        // 与 Milky 的形状函数**故意不同**：Milky 的 text_of 会把数字转成字符串，
+        // Satori 这里用 as_str，非字符串一律视为没有名字。
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"id": "1", "name": 123}))["group_name"],
+            json!("")
+        );
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"id": "1", "name": null}))["group_name"],
+            json!("")
+        );
+        // 空白群名照原样给出（这里不 trim，trim 是下游 chatlog 的事）
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"id": "1", "name": "  "}))["group_name"],
+            json!("  ")
+        );
+    }
+
+    #[test]
+    fn login_info_falls_back_to_the_deprecated_self_id() {
+        // user.id 缺失 / 空串 / null 三种都算「没有」，才轮到 self_id
+        for missing in [
+            json!({"self_id": "7"}),
+            json!({"user": {}, "self_id": "7"}),
+            json!({"user": {"id": ""}, "self_id": "7"}),
+            json!({"user": {"id": Value::Null}, "self_id": "7"}),
+        ] {
+            assert_eq!(
+                shape_onebot_data("get_login_info", missing.clone())["user_id"],
+                json!(7),
+                "{missing} 应回落到 self_id"
+            );
+        }
+        // user.id 存在时优先，哪怕 self_id 是别的值
+        assert_eq!(
+            shape_onebot_data(
+                "get_login_info",
+                json!({"user": {"id": "1"}, "self_id": "2"})
+            )["user_id"],
+            json!(1)
+        );
+        // 两个都没有 → 0
+        assert_eq!(
+            shape_onebot_data("get_login_info", json!({"adapter": "qq"}))["user_id"],
+            json!(0)
+        );
+    }
+
+    #[test]
+    fn nickname_prefers_name_but_skips_whitespace_only_values() {
+        // first_non_empty 的判据是 trim().is_empty()，但返回的是**原串**
+        let got = shape_onebot_data(
+            "get_login_info",
+            json!({"user": {"id": "1", "name": "   ", "nick": "昵称"}}),
+        );
+        assert_eq!(
+            got["nickname"],
+            json!("昵称"),
+            "全空白的 name 不能顶掉 nick"
+        );
+        let got = shape_onebot_data(
+            "get_login_info",
+            json!({"user": {"id": "1", "name": " 名字 ", "nick": "昵称"}}),
+        );
+        assert_eq!(got["nickname"], json!(" 名字 "), "name 优先且不被 trim");
+        let got = shape_onebot_data("get_login_info", json!({"user": {"id": "1"}}));
+        assert_eq!(got["nickname"], json!(""));
+    }
+
+    // ==================== 群成员 / 角色推断 ====================
+
+    #[test]
+    fn group_member_id_and_group_id_fallbacks() {
+        // 没有 user 对象时用顶层 user_id
+        let got = shape_onebot_data(
+            "get_group_member_info",
+            json!({"user_id": "9", "guild_id": "3"}),
+        );
+        assert_eq!(got["user_id"], json!(9));
+        assert_eq!(got["group_id"], json!(3), "guild_id 用来补 group_id");
+        // channel_id 是 group_id 的第二顺位
+        let got = shape_onebot_data(
+            "get_group_member_info",
+            json!({"user": {"id": "9"}, "channel_id": "4"}),
+        );
+        assert_eq!(got["group_id"], json!(4));
+        // user.id 优先于顶层 user_id
+        let got = shape_onebot_data(
+            "get_group_member_info",
+            json!({"user": {"id": "1"}, "user_id": "2"}),
+        );
+        assert_eq!(got["user_id"], json!(1));
+    }
+
+    #[test]
+    fn any_non_empty_roles_array_promotes_the_member_to_admin() {
+        // 角色由 `roles` 数组的名字/ID 子串推断（实现在 Connect crate 的
+        // satori_translate::member_role）。这里是本模块对外的既有语义：
+        // 只有 owner/群主 是 owner；空数组是 member；**其它任何非空数组都是 admin**。
+        for (roles, want) in [
+            (json!([]), "member"),
+            (json!([{"name": "群主"}]), "owner"),
+            (json!([{"id": "OWNER-1"}]), "owner"),
+            (json!([{"name": "随便一个角色"}]), "admin"),
+            (json!("owner"), "member"), // 不是数组 → 降级
+            (Value::Null, "member"),
+        ] {
+            let mut data = json!({"user": {"id": "1"}});
+            data["roles"] = roles.clone();
+            let got = shape_onebot_data("get_group_member_info", data.clone());
+            assert_eq!(got["role"], json!(want), "roles={roles}");
+        }
+    }
+
+    #[test]
+    fn member_nickname_and_card_have_distinct_priority_orders() {
+        // nickname: user.name → user.nick → member.nick → member.name
+        // card:     member.name → member.nick → nickname
+        let got = shape_onebot_data(
+            "get_group_member_info",
+            json!({"user": {"id": "1", "name": "网友"}, "nick": "名片", "roles": []}),
+        );
+        assert_eq!(got["nickname"], json!("网友"));
+        assert_eq!(got["card"], json!("名片"));
+
+        let got = shape_onebot_data(
+            "get_group_member_info",
+            json!({"user": {"id": "1"}, "nick": "群昵称", "roles": []}),
+        );
+        assert_eq!(got["nickname"], json!("群昵称"));
+        assert_eq!(
+            got["card"],
+            json!("群昵称"),
+            "只有 nick 时 card 与 nickname 同源"
+        );
+
+        let got = shape_onebot_data("get_group_member_info", json!({"user": {"id": "1"}}));
+        assert_eq!(got["nickname"], json!(""));
+        assert_eq!(got["card"], json!(""));
+    }
+
+    // ==================== get_msg 的时间与场景 ====================
+
+    #[test]
+    fn created_at_is_truncated_from_milliseconds_to_seconds() {
+        let seconds_of = |data: Value| shape_onebot_data("get_msg", data)["time"].clone();
+        assert_eq!(
+            seconds_of(json!({"created_at": 1_700_000_000_123_i64})),
+            json!(1_700_000_000_i64)
+        );
+        // 整除向零截断：不足 1s 的负数落到 0
+        assert_eq!(seconds_of(json!({"created_at": -500})), json!(0));
+        assert_eq!(seconds_of(json!({"created_at": -1_500})), json!(-1));
+        // 字符串时间戳不被接受（as_i64 对字符串是 None）→ 0
+        assert_eq!(seconds_of(json!({"created_at": "1700000000123"})), json!(0));
+        // 浮点同理
+        assert_eq!(
+            seconds_of(json!({"created_at": 1_700_000_000_000.0})),
+            json!(0)
+        );
+        assert_eq!(seconds_of(json!({})), json!(0));
+    }
+
+    #[test]
+    fn direct_channel_type_accepts_both_number_and_string_forms() {
+        // CHANNEL_DIRECT == 1
+        for type_value in [json!(1), json!("1"), json!(" 1 ")] {
+            let got = shape_onebot_data(
+                "get_msg",
+                json!({"id": "9", "channel": {"type": type_value.clone(), "id": "500"}}),
+            );
+            assert_eq!(
+                got["message_type"],
+                json!("private"),
+                "type={type_value} 应判为私聊"
+            );
+            assert_eq!(got["group_id"], json!(0), "私聊不得带群号");
+            assert_eq!(
+                got["user_id"],
+                json!(500),
+                "私聊的对方 id 只出现在 channel.id 上"
+            );
+        }
+        // 其它类型（含缺失/垃圾值）都按群聊处理
+        for type_value in [json!(0), json!(2), json!("text"), Value::Null] {
+            let got = shape_onebot_data(
+                "get_msg",
+                json!({"id": "9", "channel": {"type": type_value.clone(), "id": "500"}}),
+            );
+            assert_eq!(
+                got["message_type"],
+                json!("group"),
+                "type={type_value} 应判为群聊"
+            );
+            assert_eq!(got["group_id"], json!(500));
+            // 群聊里缺 user 时**不能**拿 channel.id 冒充发送者
+            assert_eq!(got["user_id"], json!(0), "群聊的 channel.id 是群号不是人");
+        }
+    }
+
+    #[test]
+    fn message_user_falls_back_through_member_user() {
+        let got = shape_onebot_data(
+            "get_msg",
+            json!({
+                "id": "9",
+                "channel": {"type": 0, "id": "1"},
+                "member": {"user": {"id": "77", "name": "甲"}, "roles": []},
+            }),
+        );
+        assert_eq!(got["user_id"], json!(77));
+        assert_eq!(got["sender"]["nickname"], json!("甲"));
+        // user 存在但 id 为空串 → 不算有 id；非私聊也不回落到 channel.id
+        let got = shape_onebot_data(
+            "get_msg",
+            json!({
+                "id": "9",
+                "channel": {"type": 0, "id": "1"},
+                "user": {"id": "", "name": "甲"},
+            }),
+        );
+        assert_eq!(got["user_id"], json!(0));
+        assert_eq!(
+            got["sender"]["nickname"],
+            json!("甲"),
+            "昵称与 id 判定互不影响"
+        );
+        // 完全畸形（非对象）不 panic
+        let got = shape_onebot_data("get_msg", json!("x"));
+        assert_eq!(got["message"], json!([]));
+        assert_eq!(got["message_id"], json!(0));
+        assert_eq!(got["raw_message"], json!(""));
+    }
+
+    #[test]
+    fn send_result_handles_wrapped_single_and_empty_shapes() {
+        // 数组取第一条
+        assert_eq!(
+            shape_onebot_data("send_msg", json!([{"id": "7"}, {"id": "8"}]))["message_id"],
+            json!(7)
+        );
+        // {data: [...]} 包裹同样取第一条
+        assert_eq!(
+            shape_onebot_data("send_msg", json!({"data": [{"id": "7"}]}))["message_id"],
+            json!(7)
+        );
+        // 裸对象（部分实现只回一条 Message）→ 用它自己
+        assert_eq!(
+            shape_onebot_data("send_msg", json!({"id": "7"}))["message_id"],
+            json!(7)
+        );
+        // 空数组 / 空包裹 / 无 id → 一律 0，绝不猜
+        assert_eq!(
+            shape_onebot_data("send_msg", json!([]))["message_id"],
+            json!(0)
+        );
+        assert_eq!(
+            shape_onebot_data("send_msg", json!({"data": []}))["message_id"],
+            json!(0)
+        );
+        assert_eq!(
+            shape_onebot_data("send_msg", json!({"content": "hi"}))["message_id"],
+            json!(0)
+        );
+    }
 }

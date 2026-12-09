@@ -705,4 +705,647 @@ mod tests {
             check_access_token("s3cret", &HeaderMap::new(), Some("access_tokens=s3cret")).is_err()
         );
     }
+
+    // ==================== 测试夹具 ====================
+
+    /// 手工搭一条「已建立但还没识别」的会话，写通道交给调用方扮演 IM 端。
+    ///
+    /// `handle_socket` 里 Session 是自己造的；这里绕过 WS 直接构造，
+    /// 于是 `call_raw` / 路由 / 统计这些纯逻辑分支可以在内存里确定性地测。
+    fn new_session(remote: &str) -> (Arc<Session>, mpsc::UnboundedReceiver<Message>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session = Arc::new(Session {
+            self_id: AtomicI64::new(0),
+            nickname: RwLock::new(String::new()),
+            remote: remote.to_string(),
+            connected_at: chrono::Utc::now(),
+            groups: RwLock::new(Vec::new()),
+            tx,
+            pending: SyncMutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
+        });
+        (session, rx)
+    }
+
+    /// Store 需要一个目录（配置里的 access_token / bot_access 从这里读）。
+    /// 返回 TempDir 是为了让调用方持有它，避免目录被提前删除。
+    fn test_server() -> (Arc<Server>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = Server::new(Store::new(dir.path()).expect("store"), Stats::new());
+        (server, dir)
+    }
+
+    fn ok_resp(data: Value) -> ApiResponse {
+        ApiResponse {
+            status: "ok".to_string(),
+            retcode: 0,
+            data,
+            ..Default::default()
+        }
+    }
+
+    /// 取出宿主写出的下一个请求帧，并按帧里的 echo 投递响应。
+    ///
+    /// 返回解析后的请求，测试因此能同时断言「发出去的形状」和「收回来的数据」。
+    async fn answer_next(
+        session: &Session,
+        rx: &mut mpsc::UnboundedReceiver<Message>,
+        resp: ApiResponse,
+    ) -> Value {
+        let frame = rx.recv().await.expect("宿主应写出一个请求帧");
+        let Message::Text(text) = frame else {
+            panic!("宿主写出的必须的是文本帧");
+        };
+        let req: Value = serde_json::from_str(text.as_str()).expect("请求帧必须是合法 JSON");
+        let echo = req
+            .get("echo")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let waiter = session.pending.lock().remove(&echo);
+        let waiter = waiter.expect("请求帧的 echo 必须在 pending 里有等待者");
+        let _ = waiter.send(ApiResponse {
+            echo: echo.clone(),
+            ..resp
+        });
+        req
+    }
+
+    /// 常驻应答器：每个请求都用 `reply` 生成的响应回，模拟连着的 IM 端。
+    fn spawn_answerer(
+        session: Arc<Session>,
+        mut rx: mpsc::UnboundedReceiver<Message>,
+        reply: impl Fn(&Value) -> ApiResponse + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                let Message::Text(text) = frame else {
+                    continue;
+                };
+                let Ok(req) = serde_json::from_str::<Value>(text.as_str()) else {
+                    continue;
+                };
+                let echo = req
+                    .get("echo")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let resp = ApiResponse {
+                    echo: echo.clone(),
+                    ..reply(&req)
+                };
+                let waiter = session.pending.lock().remove(&echo);
+                if let Some(waiter) = waiter {
+                    let _ = waiter.send(resp);
+                }
+            }
+        })
+    }
+
+    // ==================== Session::close / info ====================
+
+    #[test]
+    fn session_close_is_idempotent_and_emits_exactly_one_close_frame() {
+        let (session, mut rx) = new_session("10.0.0.1:5000");
+        assert!(!session.is_closed());
+
+        session.close("first");
+        assert!(session.is_closed(), "close 后必须立刻可见地进入已关闭态");
+
+        // 入队是同步的（unbounded channel），try_recv 即可取到，不需要 await
+        let frame = rx.try_recv().expect("第一次 close 应同步写出 Close 帧");
+        let Message::Close(Some(frame)) = frame else {
+            panic!("close 必须写出带原因的 Close 帧");
+        };
+        assert_eq!(frame.code, 1000);
+        assert_eq!(&*frame.reason, "first");
+
+        // 二次 close 直接被 swap 短路：不得再写一帧，否则对端会看到两次关闭。
+        session.close("second");
+        assert!(
+            rx.try_recv().is_err(),
+            "重复 close 不该再发出第二个 Close 帧"
+        );
+    }
+
+    #[test]
+    fn session_close_drops_pending_waiters_and_clears_the_map() {
+        let (session, _rx) = new_session("10.0.0.1:5000");
+        let (tx, mut waiter_rx) = oneshot::channel::<ApiResponse>();
+        session.pending.lock().insert("e1".to_string(), tx);
+
+        session.close("gone");
+
+        assert!(
+            session.pending.lock().is_empty(),
+            "close 必须清空 pending，让等待方立刻失败而不是干等 30s"
+        );
+        // Sender 被 drop 必须是 **Closed**：`Empty`（还没人回）与 `Disconnected`
+        // 都算 is_err()，只有精确到变体才能真正证明「等待方立刻失败」。
+        assert!(
+            matches!(
+                waiter_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
+            "close 必须 drop 掉 Sender（→ Closed），而不是 merely 没人回（Empty）"
+        );
+    }
+
+    #[test]
+    fn session_info_reflects_live_identity_and_group_cache() {
+        let (session, _rx) = new_session("10.0.0.1:5000");
+        let fresh = session.info();
+        assert_eq!(fresh.self_id, 0);
+        assert_eq!(fresh.nickname, "");
+        assert_eq!(fresh.remote_addr, "10.0.0.1:5000");
+        assert_eq!(fresh.group_count, 0);
+        assert!(fresh.groups.is_empty());
+
+        session.self_id.store(777, Ordering::SeqCst);
+        *session.nickname.write() = "奈亚子".to_string();
+        *session.groups.write() = vec![
+            Group {
+                group_id: 1,
+                group_name: "a".to_string(),
+                member_count: 2,
+                max_member_count: 3,
+            },
+            Group {
+                group_id: 2,
+                group_name: "b".to_string(),
+                member_count: 4,
+                max_member_count: 5,
+            },
+        ];
+
+        let info = session.info();
+        assert_eq!(info.self_id, 777);
+        assert_eq!(info.nickname, "奈亚子");
+        assert_eq!(
+            info.group_count,
+            info.groups.len(),
+            "group_count 必须与 groups 长度同源，WebUI 两处展示不能矛盾"
+        );
+        assert_eq!(info.group_count, 2);
+        assert_eq!(info.groups[1].group_name, "b");
+        // connected_at 建连即定，不随身份变化漂移
+        assert_eq!(info.connected_at, fresh.connected_at);
+    }
+
+    // ==================== Server 只读聚合 ====================
+
+    #[test]
+    fn bot_ids_are_sorted_even_though_the_map_is_not_ordered() {
+        let (server, _dir) = test_server();
+        assert!(server.get_bot_ids().is_empty());
+
+        // HashMap 迭代顺序随机；排序是 get_bot_ids 对上层（/api/bots、call 的
+        // 单 bot 判定）提供的唯一稳定契约。
+        for id in [900_i64, 10, 50000, 7] {
+            let (session, _rx) = new_session("127.0.0.1:1");
+            session.self_id.store(id, Ordering::SeqCst);
+            server.sessions.write().insert(id, session);
+        }
+        assert_eq!(server.get_bot_ids(), vec![7, 10, 900, 50000]);
+        let bots = server.get_bots();
+        assert_eq!(bots.len(), 4);
+        assert_eq!(
+            bots.iter().filter(|b| b.self_id == 50000).count(),
+            1,
+            "get_bots 必须一会话一条，不重复不遗漏"
+        );
+    }
+
+    #[test]
+    fn lookup_group_name_guards_the_id_boundary_and_trims() {
+        let (server, _dir) = test_server();
+        let (session, _rx) = new_session("127.0.0.1:1");
+        *session.groups.write() = vec![
+            Group {
+                group_id: 100,
+                group_name: "  正式群  ".to_string(),
+                member_count: 0,
+                max_member_count: 0,
+            },
+            Group {
+                group_id: 200,
+                group_name: "   ".to_string(),
+                member_count: 0,
+                max_member_count: 0,
+            },
+            Group {
+                group_id: 300,
+                group_name: String::new(),
+                member_count: 0,
+                max_member_count: 0,
+            },
+        ];
+        server.sessions.write().insert(1, session);
+
+        // 边界：0 与负数直接短路，连 map 都不该查
+        assert_eq!(server.lookup_group_name(0), None);
+        assert_eq!(server.lookup_group_name(-1), None);
+        assert_eq!(server.lookup_group_name(i64::MIN), None);
+
+        assert_eq!(
+            server.lookup_group_name(100).as_deref(),
+            Some("正式群"),
+            "群名两端空白必须 trim 后再返回"
+        );
+        // 空白群名等于没有名字：不能把 "  " 当成群名喂给模板
+        assert_eq!(server.lookup_group_name(200), None);
+        assert_eq!(server.lookup_group_name(300), None);
+        assert_eq!(server.lookup_group_name(999), None);
+    }
+
+    // ==================== Server::call 路由 ====================
+
+    #[tokio::test]
+    async fn call_without_any_connection_reports_no_connection() {
+        let (server, _dir) = test_server();
+        let err = server
+            .call("get_login_info", Value::Null)
+            .await
+            .expect_err("零连接必须报错");
+        assert_eq!(err.to_string(), "no onebot connection");
+    }
+
+    #[tokio::test]
+    async fn call_with_several_bots_refuses_to_guess() {
+        let (server, _dir) = test_server();
+        for id in [11_i64, 22] {
+            let (session, _rx) = new_session("127.0.0.1:1");
+            server.sessions.write().insert(id, session);
+        }
+        let err = server
+            .call("send_msg", json!({}))
+            .await
+            .expect_err("多 bot 时不得随机挑一个发出去");
+        assert!(
+            err.to_string()
+                .contains("multiple bots connected, use CallWithBot"),
+            "报错要指名出路，实际 {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_forwards_action_and_params_to_the_single_bot() {
+        let (server, _dir) = test_server();
+        let (session, mut rx) = new_session("127.0.0.1:1");
+        server.sessions.write().insert(11, session.clone());
+
+        let caller = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                server
+                    .call("get_group_member_list", json!({"group_id": 7}))
+                    .await
+            })
+        };
+        let req = answer_next(&session, &mut rx, ok_resp(json!([{"uid": "1"}]))).await;
+        assert_eq!(req["action"], "get_group_member_list");
+        assert_eq!(req["params"], json!({"group_id": 7}));
+
+        let resp = caller.await.unwrap().expect("单 bot 时 call 应直接路由");
+        assert_eq!(resp.status, "ok");
+        assert_eq!(resp.data[0]["uid"], json!("1"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_with_bot_waits_out_the_identify_window_instead_of_failing_fast() {
+        // 生产事故复刻：入站事件在 get_login_info→get_group_list 完成前就触发出站，
+        // 旧实现立即 bail("bot not connected") 让回显静默丢失。
+        // 这里用虚拟时间把「识别 300ms 后才完成」确定性地喂进去。
+        let (server, _dir) = test_server();
+        let late = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let (session, rx) = new_session("127.0.0.1:1");
+                session.self_id.store(4242, Ordering::SeqCst);
+                spawn_answerer(session.clone(), rx, |req| {
+                    ok_resp(json!({"echoed": req["action"]}))
+                });
+                server.sessions.write().insert(4242, session);
+            })
+        };
+
+        let resp = server
+            .call_with_bot(4242, "send_group_msg", json!({"msg": "hi"}))
+            .await
+            .expect("识别在 2s 窗口内完成时不得报错");
+        assert_eq!(resp.data["echoed"], json!("send_group_msg"));
+        late.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_with_bot_gives_up_after_the_full_identify_window() {
+        let (server, _dir) = test_server();
+        let started = tokio::time::Instant::now();
+        let err = server
+            .call_with_bot(4242, "get_login_info", Value::Null)
+            .await
+            .expect_err("始终没连上就必须失败");
+        let waited = started.elapsed();
+
+        assert_eq!(err.to_string(), "bot not connected: 4242");
+        // 窗口长度是那次竞态修复的一部分：缩短到几百毫秒会让竞态重新出现。
+        assert!(
+            waited >= Duration::from_millis(2_000) && waited < Duration::from_millis(2_200),
+            "应等满 2s 识别窗口再失败，实际 {waited:?}"
+        );
+    }
+
+    // ==================== call_raw ====================
+
+    #[tokio::test]
+    async fn call_raw_refuses_a_closed_session_without_writing() {
+        let (session, mut rx) = new_session("10.0.0.1:5000");
+        session.close("bye");
+        // close() 自己会写一帧 Close，先把它取走，之后通道里只可能剩 call_raw 的产物
+        let Message::Close(_) = rx.try_recv().expect("close 应写出 Close 帧") else {
+            panic!("close 写出的应是 Close 帧");
+        };
+
+        let err = call_raw(&session, "get_login_info", Value::Null, None)
+            .await
+            .expect_err("已关闭的会话不该再发请求");
+        assert_eq!(err.to_string(), "session closed");
+        assert!(
+            rx.try_recv().is_err(),
+            "closed 检查必须在写通道之前，否则会给对端发野请求"
+        );
+        assert!(
+            session.pending.lock().is_empty(),
+            "closed 检查提前返回时不该留下等待者"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_raw_reports_send_failure_and_leaves_no_orphan_waiter() {
+        let (session, rx) = new_session("10.0.0.1:5000");
+        drop(rx); // 写通道另一端的接收者消失
+
+        let err = call_raw(&session, "get_login_info", json!({}), None)
+            .await
+            .expect_err("发送失败必须报错而不是挂住");
+        assert_eq!(err.to_string(), "ws send failed");
+        assert!(
+            session.pending.lock().is_empty(),
+            "发送失败时必须回滚 pending，否则每失败一次就泄漏一个 oneshot"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_raw_times_out_after_thirty_seconds_and_cleans_up() {
+        let (session, _rx) = new_session("10.0.0.1:5000");
+        // 不启动应答器：对端沉默。虚拟时钟让 30s 超时瞬间发生。
+        let stats = Stats::new();
+        let err = call_raw(&session, "get_login_info", Value::Null, Some(stats.clone()))
+            .await
+            .expect_err("对端沉默必须超时");
+        assert_eq!(err.to_string(), "timeout");
+        assert!(
+            session.pending.lock().is_empty(),
+            "超时后必须摘掉等待者，否则重连同一 self_id 时旧 echo 还能被投递"
+        );
+        // 语义：sent 统计的是「写出去了多少请求」，超时也计一次。
+        assert_eq!(stats.snapshot().sent_count, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_raw_is_canceled_when_the_waiter_is_evicted() {
+        let (session, mut rx) = new_session("10.0.0.1:5000");
+        let caller = {
+            let session = session.clone();
+            tokio::spawn(
+                async move { call_raw(&session, "get_login_info", Value::Null, None).await },
+            )
+        };
+        let frame = rx.recv().await.expect("请求应已写出");
+        let Message::Text(_) = frame else {
+            panic!("应为文本帧");
+        };
+        // 模拟另一次 close() 抢占：pending 被清空 → Sender drop → 等待方 canceled
+        session.pending.lock().clear();
+
+        let err = caller.await.unwrap().expect_err("被摘掉等待者必须报错");
+        assert_eq!(err.to_string(), "canceled");
+    }
+
+    #[tokio::test]
+    async fn wire_request_omits_null_params_and_carries_a_unique_uuid_echo() {
+        let (session, mut rx) = new_session("10.0.0.1:5000");
+        let first = {
+            let session = session.clone();
+            tokio::spawn(async move { call_raw(&session, "get_status", Value::Null, None).await })
+        };
+        let req = answer_next(&session, &mut rx, ok_resp(json!({"online": true}))).await;
+        assert_eq!(req["action"], "get_status");
+        assert!(
+            req.get("params").is_none(),
+            "params 为 null 时整个字段必须省略；OneBot 实现看到 \"params\":null 会当成对象解析"
+        );
+        let echo1 = req["echo"].as_str().expect("echo 必须是字符串").to_string();
+        assert!(
+            Uuid::parse_str(&echo1).is_ok(),
+            "echo 必须是 uuid，实际 {echo1}"
+        );
+        first.await.unwrap().expect("第一次调用应成功");
+
+        let second = {
+            let session = session.clone();
+            tokio::spawn(
+                async move { call_raw(&session, "get_status", json!({"foo": 1}), None).await },
+            )
+        };
+        let req2 = answer_next(&session, &mut rx, ok_resp(json!({}))).await;
+        assert_eq!(req2["params"], json!({"foo": 1}));
+        let echo2 = req2["echo"]
+            .as_str()
+            .expect("echo 必须是字符串")
+            .to_string();
+        assert_ne!(echo1, echo2, "echo 必须逐请求唯一，否则并发响应会串号");
+        second.await.unwrap().expect("第二次调用应成功");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_actions_are_counted_twice_on_ok_only() {
+        // Go 的 callWithSession 语义：每次成功写 +1，send_* 且 status==ok 再 +1。
+        // 计数口径会直接体现在 /api/stats 上，属对外契约。
+        for (action, status, want) in [
+            ("send_group_msg", "ok", 2),
+            ("send_private_msg", "ok", 2),
+            ("send_msg", "ok", 2),
+            ("send_group_msg", "failed", 1),
+            ("send_forward_msg", "ok", 1),
+            ("get_group_info", "ok", 1),
+        ] {
+            let (session, rx) = new_session("10.0.0.1:5000");
+            spawn_answerer(session.clone(), rx, move |_| ApiResponse {
+                status: status.to_string(),
+                ..Default::default()
+            });
+            let stats = Stats::new();
+            call_raw(&session, action, json!({}), Some(stats.clone()))
+                .await
+                .expect("调用应成功");
+            assert_eq!(
+                stats.snapshot().sent_count,
+                want,
+                "action={action} status={status} 的 sent 计数不符"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_raw_without_stats_still_works() {
+        // handle_socket 之外的调用方可能传 None；统计缺失不能影响调用本身。
+        let (session, rx) = new_session("10.0.0.1:5000");
+        spawn_answerer(session.clone(), rx, |_| ok_resp(json!({"ok": 1})));
+        let resp = call_raw(&session, "get_login_info", Value::Null, None)
+            .await
+            .expect("stats 为空不应影响调用");
+        assert_eq!(resp.data, json!({"ok": 1}));
+        assert_eq!(resp.status, "ok");
+    }
+
+    // ==================== 数值与形状的边界 ====================
+
+    #[test]
+    fn value_as_i64_coercion_matrix() {
+        // 字符串允许两侧空白
+        assert_eq!(value_as_i64(&json!(" 12 ")), 12);
+        // 浮点向零截断（不是四舍五入）
+        assert_eq!(value_as_i64(&json!(12.9)), 12);
+        assert_eq!(value_as_i64(&json!(-3.7)), -3);
+        // 非十进制字符串不解析：科学计数法会被当成 0，而不是 1000
+        assert_eq!(value_as_i64(&json!("1e3")), 0);
+        assert_eq!(value_as_i64(&json!("0x10")), 0);
+        // 布尔/空/容器一律 0
+        for v in [json!(true), Value::Null, json!([]), json!({}), json!("")] {
+            assert_eq!(value_as_i64(&v), 0, "{v} 应降级为 0");
+        }
+        // 超出 i64 的字符串解析失败 → 0
+        assert_eq!(value_as_i64(&json!("99999999999999999999")), 0);
+        // 已知危险边界：JSON 里的 u64 走 `as i64` 回绕，不是报错。
+        // 超过 i64::MAX 的 id 在下游会变成负数（OneBot id 实际不会这么大）。
+        assert_eq!(value_as_i64(&json!(u64::MAX)), -1);
+        assert_eq!(value_as_i64(&json!(i64::MAX)), i64::MAX);
+    }
+
+    #[test]
+    fn json_i64_missing_key_is_zero() {
+        assert_eq!(json_i64(&json!({"a": 1}), "b"), 0);
+        assert_eq!(json_i64(&Value::Null, "a"), 0);
+        assert_eq!(json_i64(&json!({"a": null}), "a"), 0);
+    }
+
+    #[test]
+    fn event_self_id_only_reports_a_real_id() {
+        assert_eq!(event_self_id(&json!({"self_id": 5})), Some(5));
+        assert_eq!(event_self_id(&json!({"self_id": "5"})), Some(5));
+        // 0 视为「未知」，与 None 同义（上层用它判断是否需要补 self_id）
+        assert_eq!(event_self_id(&json!({})), None);
+        assert_eq!(event_self_id(&json!({"self_id": "0"})), None);
+        assert_eq!(event_self_id(&json!({"self_id": false})), None);
+        assert_eq!(event_self_id(&Value::Null), None);
+    }
+
+    #[test]
+    fn ensure_self_id_rewrites_only_the_top_level_key() {
+        // 已识别连接上收到的事件一律以连接身份为准：
+        // 伪造 self_id 的事件不能被拿去冒充另一个 bot 的路由。
+        let ev = ensure_self_id(
+            json!({
+                "self_id": 1,
+                "post_type": "message",
+                "detail_body": {"self_id": 999},
+            }),
+            55,
+        );
+        assert_eq!(ev["self_id"], json!(55));
+        assert_eq!(
+            ev["detail_body"]["self_id"],
+            json!(999),
+            "只覆盖顶层 self_id，嵌套的转发原文必须原样保留"
+        );
+        assert_eq!(ev["post_type"], json!("message"));
+
+        // 没有该字段时补上
+        let ev = ensure_self_id(json!({"post_type": "notice"}), 55);
+        assert_eq!(ev["self_id"], json!(55));
+
+        // 连接未识别（self_id==0）时不注入 0，保留事件自带身份
+        let untouched = json!({"self_id": 7, "post_type": "message"});
+        assert_eq!(ensure_self_id(untouched.clone(), 0), untouched);
+
+        // 非对象事件（畸形输入）不得 panic，也不得改形状
+        assert_eq!(ensure_self_id(json!([1, 2]), 55), json!([1, 2]));
+        assert_eq!(ensure_self_id(Value::Null, 55), Value::Null);
+        assert_eq!(ensure_self_id(json!("x"), 55), json!("x"));
+    }
+
+    #[test]
+    fn percent_decode_is_single_pass_and_lossy_on_invalid_utf8() {
+        // 只解一层：`%2541` 解成 `%41` 而不是 `A`，避免二次解码把
+        // 上游已经转义过的令牌拆成别的东西。
+        assert_eq!(percent_decode("%2541"), "%41");
+        // `+` 是空格的表单编码，`%2B` 才是真正的加号
+        assert_eq!(percent_decode("%2B"), "+");
+        assert_eq!(percent_decode("a+b+c"), "a b c");
+        // 截断的转义原样保留（末尾 1~2 字节都不能被吞掉）
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("%4"), "%4");
+        assert_eq!(percent_decode("a%4"), "a%4");
+        // 非法十六进制
+        assert_eq!(percent_decode("%4g"), "%4g");
+        assert_eq!(percent_decode("%%%"), "%%%");
+        // 大小写十六进制等价
+        assert_eq!(percent_decode("%c3%a9"), percent_decode("%C3%A9"));
+        assert_eq!(percent_decode("%C3%A9"), "é");
+        // 非法 UTF-8 字节序列用替换字符兜底，绝不 panic
+        assert_eq!(percent_decode("%FF"), "\u{FFFD}");
+        // 空串
+        assert_eq!(percent_decode(""), "");
+    }
+
+    #[test]
+    fn access_token_edge_cases_never_panic_and_never_default_to_allow() {
+        // 查询串里给了空的 access_token，不能把空串当有效凭据
+        assert!(check_access_token("s3cret", &HeaderMap::new(), Some("access_token=")).is_err());
+        // 期望值非空时，空查询串/只含分隔符都不放行
+        assert!(check_access_token("s3cret", &HeaderMap::new(), Some("")).is_err());
+        assert!(check_access_token("s3cret", &HeaderMap::new(), Some("&&&")).is_err());
+        // 键名区分大小写：`Access_Token` 不算
+        assert!(
+            check_access_token("s3cret", &HeaderMap::new(), Some("Access_Token=s3cret")).is_err()
+        );
+        // 多字节令牌必须按解码后的字节比较
+        assert!(
+            check_access_token("é", &HeaderMap::new(), Some("access_token=%C3%A9")).is_ok(),
+            "百分号编码的多字节令牌应能通过"
+        );
+        assert!(check_access_token("é", &HeaderMap::new(), Some("access_token=e")).is_err());
+        // 非 UTF-8 的 Authorization 头：to_str 失败要静默跳过，不能 panic，
+        // 也不能因为「读不出令牌」就放行。
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            axum::http::HeaderValue::from_bytes(&[b"Bearer s3cr".as_slice(), &[0xFF]].concat())
+                .expect("字节头应能构造"),
+        );
+        assert!(check_access_token("s3cret", &headers, None).is_err());
+        // 只有 scheme 没有 token（分隔符后为空）
+        headers.insert(AUTHORIZATION, "Bearer ".parse().unwrap());
+        assert!(check_access_token("s3cret", &headers, None).is_err());
+        // 制表符分隔不是合法的分隔方式（实现只认第一个空格）
+        headers.insert(AUTHORIZATION, "Bearer\ts3cret".parse().unwrap());
+        assert!(check_access_token("s3cret", &headers, None).is_err());
+    }
 }
+
+/// `handle_socket` / `ws_upgrade` 需要真 WebSocket，单独放一个文件走内存链路。
+/// 声明必须在这里：未声明的 .rs 文件完全不参与编译。
+#[cfg(test)]
+mod socket_tests;

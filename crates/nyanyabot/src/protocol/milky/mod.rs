@@ -347,4 +347,199 @@ mod tests {
         });
         assert!(adapter.bot_ids().is_empty());
     }
+
+    // ==================== 配置反序列化的真实边界 ====================
+
+    #[test]
+    fn serde_default_tolerates_missing_fields_but_not_explicit_nulls() {
+        // `#[serde(default)]` 只补**缺失**的键；显式写 null 是类型错误。
+        // 这个不对称决定了宿主行为：null 会被 app.rs 的 register_protocol
+        // 静默忽略（协议直接不启用），而缺字段只是走默认值。
+        let parsed: MilkySettings = serde_json::from_value(json!({})).expect("空对象必须可用");
+        assert!(!parsed.enabled);
+        assert_eq!(parsed.endpoint, "");
+        assert_eq!(parsed.self_id, 0);
+
+        for bad in [
+            json!({"endpoint": Value::Null}),
+            json!({"self_id": Value::Null}),
+            json!({"enabled": "yes"}),
+            json!({"self_id": "10000"}), // 字符串 self_id 不被接受
+            json!({"enabled": 1}),
+        ] {
+            let err = serde_json::from_value::<MilkySettings>(bad.clone())
+                .expect_err("{bad} 应判为配置错误");
+            // 错误文案里不能带出 access_token 的值
+            assert!(!err.to_string().contains("secret"), "错误文案泄露配置值");
+        }
+    }
+
+    #[test]
+    fn unknown_settings_fields_are_ignored_for_forward_compatibility() {
+        // 新版协议端多吐字段时老宿主必须照常启动（不 deny_unknown_fields）
+        let parsed: MilkySettings = serde_json::from_value(json!({
+            "enabled": true,
+            "endpoint": "http://127.0.0.1:8080",
+            "self_id": 3,
+            "some_future_field": {"a": 1},
+        }))
+        .expect("未知字段不该让配置失败");
+        assert!(parsed.enabled);
+        assert_eq!(parsed.self_id, 3);
+    }
+
+    #[test]
+    fn access_token_survives_serialisation_and_is_not_trimmed_at_construction() {
+        // 已知坑：MilkyApi::new 只 trim endpoint 的尾部斜杠，**不 trim token**。
+        // 配置里手写的 " s3cret " 会带着空格进 Authorization 头 → 协议端 401。
+        // 这里锁住现状，提示配置方（以及未来想加 trim 的人）。
+        let adapter = MilkyAdapter::new(&MilkySettings {
+            enabled: true,
+            endpoint: "http://127.0.0.1:8080".to_string(),
+            access_token: "  s3cret  ".to_string(),
+            self_id: 1,
+        });
+        assert_eq!(adapter.api.token(), "  s3cret  ");
+
+        let round: MilkySettings =
+            serde_json::from_value(serde_json::to_value(adapter_settings()).expect("ser"))
+                .expect("de");
+        assert_eq!(round.access_token, "secret");
+        assert_eq!(round.endpoint, "http://127.0.0.1:8080");
+        assert_eq!(round.self_id, 10_000);
+        assert!(round.enabled);
+    }
+
+    fn adapter_settings() -> MilkySettings {
+        settings()
+    }
+
+    // ==================== 构造期规范化与调用前的校验 ====================
+
+    #[test]
+    fn endpoint_trailing_slashes_are_stripped_once_at_construction() {
+        // 请求是 `POST {endpoint}/api/{x}`，留着尾斜杠会变成 `//api/`，
+        // 多数协议端会 404 —— 这是构造期就必须抹平的差异。
+        for (raw, want) in [
+            ("http://127.0.0.1:8080/", "http://127.0.0.1:8080"),
+            ("http://127.0.0.1:8080///", "http://127.0.0.1:8080"),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+            // 只去尾部，路径前缀与内部斜杠保留
+            ("http://host/base/", "http://host/base"),
+            // 全斜杠会被清成空串，随后由 check_endpoint 拦住
+            ("/", ""),
+        ] {
+            let adapter = MilkyAdapter::new(&MilkySettings {
+                enabled: true,
+                endpoint: raw.to_string(),
+                access_token: String::new(),
+                self_id: 1,
+            });
+            assert_eq!(adapter.api.endpoint(), want, "endpoint={raw:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn call_fails_locally_on_an_invalid_endpoint_without_touching_the_network() {
+        // 校验发生在建连之前：配置写错时立刻报错，不会挂 30s 超时。
+        // （translate_action 先成功，才轮到 check_endpoint。）
+        for (endpoint, want_in_msg) in [
+            ("", "milky endpoint is empty"),
+            ("127.0.0.1:8080", "must start with http:// or https://"),
+            (
+                "ftp://127.0.0.1:8080",
+                "must start with http:// or https://",
+            ),
+        ] {
+            let adapter = MilkyAdapter::new(&MilkySettings {
+                enabled: true,
+                endpoint: endpoint.to_string(),
+                access_token: String::new(),
+                self_id: 1,
+            });
+            let err = adapter
+                .call(1, "get_group_info", json!({"group_id": 1}))
+                .await
+                .expect_err("{endpoint} 必须被判为非法");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(want_in_msg),
+                "endpoint={endpoint:?} 报错={msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn call_native_validates_the_endpoint_too() {
+        // 逃生门不能绕过校验，否则 native 调用会变成挂 30s 的野请求
+        let adapter = MilkyAdapter::new(&MilkySettings {
+            enabled: true,
+            endpoint: "localhost:8080".to_string(),
+            access_token: String::new(),
+            self_id: 1,
+        });
+        let err = adapter
+            .call_native(1, "GetGroupList", json!({}))
+            .await
+            .expect_err("非法 endpoint 应报错");
+        assert!(err.to_string().contains("must start with"), "{err}");
+    }
+
+    // ==================== bot_ids / capabilities ====================
+
+    #[test]
+    fn a_negative_self_id_is_still_published_as_a_bot() {
+        // 只有 0 被当成「未知」。负数配置会被原样发布成账号，
+        // 从而在 ProtocolRegistry 里占住一个 self_id 路由位。
+        // 这不是崩溃，但说明 self_id 的合法性校验不在此层。
+        let adapter = MilkyAdapter::new(&MilkySettings {
+            enabled: true,
+            endpoint: "http://127.0.0.1:8080".to_string(),
+            access_token: String::new(),
+            self_id: -1,
+        });
+        assert_eq!(adapter.bot_ids(), vec![-1]);
+    }
+
+    #[test]
+    fn capabilities_are_returned_by_value() {
+        // 每次调用返回独立副本：调用方改自己的副本不能污染适配器对外声明的能力，
+        // 否则一个插件的误用会让 WebUI 上所有 bot 的能力表都错。
+        let adapter = MilkyAdapter::new(&settings());
+        let mut copy = adapter.capabilities();
+        copy.features.push("make-believe".to_string());
+        copy.protocol = ProtocolKind::OneBot;
+
+        let fresh = adapter.capabilities();
+        assert_eq!(fresh.protocol, ProtocolKind::Milky);
+        assert!(!fresh.supports("make-believe"));
+        assert_eq!(fresh.features.len(), 9, "能力表长度是对外契约的一部分");
+        assert_eq!(adapter.capabilities().features, fresh.features);
+    }
+
+    #[test]
+    fn capabilities_list_every_declared_feature_and_nothing_else() {
+        let adapter = MilkyAdapter::new(&settings());
+        let caps = adapter.capabilities();
+        let declared: Vec<&str> = caps.features.iter().map(String::as_str).collect();
+        assert_eq!(
+            declared,
+            vec![
+                "group",
+                "private",
+                "temp",
+                "notice",
+                "request",
+                "forward",
+                "reaction",
+                "file_upload",
+                "native_api",
+            ],
+            "顺序与集合都不该意外变化：WebUI 直接展示这份列表"
+        );
+        // 明确未声明的能力必须报不支持（而不是含糊地「也许行」）
+        for missing in ["voice", "at_all", "essence", "guild"] {
+            assert!(!caps.supports(missing), "{missing} 不该被声明为支持");
+        }
+    }
 }

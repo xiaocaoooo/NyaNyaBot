@@ -308,6 +308,7 @@ pub fn extract_message_id(event: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::onebot::ob11::ApiResponse;
     use serde_json::json;
 
     #[test]
@@ -391,5 +392,576 @@ mod tests {
         assert!(should2);
         let should3 = false || true; // start_sent
         assert!(should3);
+    }
+
+    // ==================== 夹具 ====================
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    enum Outcome {
+        #[default]
+        Ok,
+        /// 对端返回一个业务失败响应（retcode != 0 且 status != ok）
+        Failed,
+        /// 调用本身失败（传输层异常）
+        Err,
+    }
+
+    /// 出站调用记录器。**锁内只 clone**，绝不持锁回调生产函数（自死锁陷阱）。
+    #[derive(Default)]
+    struct Recorder {
+        calls: Mutex<Vec<(String, Value, i64, String)>>,
+        outcomes: Mutex<std::collections::VecDeque<Outcome>>,
+    }
+
+    impl Recorder {
+        fn queue(&self, outcome: Outcome) {
+            self.outcomes.lock().expect("outcomes").push_back(outcome);
+        }
+
+        fn next_outcome(&self) -> Outcome {
+            let mut q = self.outcomes.lock().expect("outcomes");
+            q.pop_front().unwrap_or_default()
+        }
+
+        fn seen(&self) -> Vec<(String, Value, i64, String)> {
+            self.calls.lock().expect("calls").clone()
+        }
+
+        fn actions(&self) -> Vec<String> {
+            self.seen().into_iter().map(|c| c.0).collect()
+        }
+    }
+
+    fn fake_call(rec: Arc<Recorder>) -> CallOneBotFn {
+        Arc::new(move |action, params, self_id, trace_id| {
+            let rec = Arc::clone(&rec);
+            Box::pin(async move {
+                rec.calls
+                    .lock()
+                    .expect("calls")
+                    .push((action, params, self_id, trace_id));
+                match rec.next_outcome() {
+                    Outcome::Ok => Ok(ApiResponse {
+                        status: "ok".into(),
+                        retcode: 0,
+                        ..Default::default()
+                    }),
+                    Outcome::Failed => Ok(ApiResponse {
+                        status: "failed".into(),
+                        retcode: 1400,
+                        msg: "internal error".into(),
+                        ..Default::default()
+                    }),
+                    Outcome::Err => Err(anyhow::anyhow!("upstream down")),
+                }
+            })
+        })
+    }
+
+    fn ctx(plugin_id: &str, message_id: Value) -> CommandReactionContext {
+        CommandReactionContext {
+            plugin_id: plugin_id.into(),
+            listener_id: "cmd".into(),
+            self_id: 7,
+            message_id,
+            effective: false,
+            start_sent: false,
+        }
+    }
+
+    /// 配置 `p`/`cmd` 这条命令的表情回应。返回的 TempDir 必须被调用方持有。
+    fn store_with_reaction(
+        enabled: bool,
+        start_enabled: bool,
+        end_enabled: bool,
+        start_emoji: &str,
+        end_emoji: &str,
+    ) -> (Arc<Store>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::new(dir.path()).expect("store");
+        store
+            .update(|cfg| {
+                cfg.plugin_controls
+                    .entry("p".to_string())
+                    .or_default()
+                    .command_reactions
+                    .insert(
+                        "cmd".to_string(),
+                        CommandReactionConfig {
+                            enabled,
+                            start_enabled,
+                            end_enabled,
+                            start_emoji_id: start_emoji.to_string(),
+                            end_emoji_id: end_emoji.to_string(),
+                        },
+                    );
+            })
+            .expect("写入配置");
+        (store, dir)
+    }
+
+    /// emoji 两侧故意带空格：发送处必须 trim，配置读取处不 trim。
+    fn started_store() -> (Arc<Store>, tempfile::TempDir) {
+        store_with_reaction(true, true, true, " 100 ", " 200 ")
+    }
+
+    // ==================== tracker 语义 ====================
+
+    #[test]
+    fn blank_trace_id_never_enters_the_tracker() {
+        // trace_id 是 map 的键：空键会让所有「无 trace」的调用互相覆盖，
+        // 并且永远无法按 trace 清理。这里锁死「空白 trace 不入表」。
+        let t = CommandReactionTracker::new();
+        for blank in ["", "   ", "\t"] {
+            t.begin(blank, ctx("p", json!(1)));
+            assert!(t.take(blank).is_none(), "空白 trace_id {blank:?} 不该入表");
+            assert!(t.with_mut(blank, |c| c.effective).is_none());
+        }
+    }
+
+    #[test]
+    fn begin_overwrites_the_previous_context_for_the_same_trace() {
+        let t = CommandReactionTracker::new();
+        t.begin("t1", ctx("p", json!(1)));
+        t.begin("t1", ctx("q", json!(2)));
+        let got = t.take("t1").expect("应有上下文");
+        assert_eq!(got.plugin_id, "q", "同一 trace 后写覆盖前写");
+        assert_eq!(got.message_id, json!(2));
+        assert!(t.take("t1").is_none(), "take 必须是消费式的");
+    }
+
+    #[test]
+    fn mark_effective_is_scoped_to_the_owning_plugin() {
+        let t = CommandReactionTracker::new();
+        t.begin("t1", ctx("p", json!(1)));
+        // 别的插件不能替这条 trace 宣告「我已处理」——否则 A 会让 B 的表情被点亮
+        assert!(!t.mark_effective_for_plugin("t1", "other"));
+        assert!(
+            !t.take("t1").expect("标记失败不该消费上下文").effective,
+            "认领失败的一方不得改动上下文"
+        );
+        let t = CommandReactionTracker::new();
+        t.begin("t1", ctx("p", json!(1)));
+        assert!(t.mark_effective_for_plugin("t1", "p"));
+        assert!(t.take("t1").expect("上下文仍在").effective);
+        // 不存在的 trace 一律 false，不 panic
+        assert!(!t.mark_effective_for_plugin("nope", "p"));
+        assert!(!t.mark_effective("nope"));
+    }
+
+    #[test]
+    fn with_mut_reads_and_writes_in_place() {
+        let t = CommandReactionTracker::new();
+        t.begin("t1", ctx("p", json!(1)));
+        assert_eq!(t.with_mut("t1", |c| c.start_sent), Some(false));
+        let renamed = t.with_mut("t1", |c| {
+            c.self_id = 99;
+            c.listener_id.clone()
+        });
+        assert_eq!(renamed, Some("cmd".to_string()));
+        assert_eq!(t.take("t1").expect("仍在").self_id, 99);
+        assert!(t.with_mut("missing", |_| ()).is_none());
+    }
+
+    #[test]
+    fn claim_start_send_is_single_use_until_cleared() {
+        let t = CommandReactionTracker::new();
+        t.begin("t1", ctx("p", json!(42)));
+        assert!(t.mark_effective("t1"));
+
+        let first = t.claim_start_send("t1").expect("首次认领应成功");
+        assert_eq!(first.message_id, json!(42), "返回的是认领瞬间的快照");
+        assert!(first.start_sent, "快照里已标记为已发，供调用方判断");
+        assert!(t.claim_start_send("t1").is_none(), "并发第二个认领必须失败");
+
+        // 发送失败后允许重试（maybe_send_start 会走这一步）
+        t.clear_start_sent("t1");
+        assert!(t.claim_start_send("t1").is_some(), "清零后应可重新认领");
+        // 不存在的 trace：静默无操作
+        t.clear_start_sent("missing");
+        assert!(t.claim_start_send("missing").is_none());
+    }
+
+    // ==================== message_id 判定 ====================
+
+    #[test]
+    fn extract_message_id_matrix() {
+        // 数字：0 视为缺失并回落到 real_seq
+        assert_eq!(extract_message_id(&json!({"message_id": 7})), json!(7));
+        assert_eq!(extract_message_id(&json!({"message_id": 0})), Value::Null);
+        assert_eq!(
+            extract_message_id(&json!({"message_id": 0, "real_seq": "9"})),
+            json!(9),
+            "0 必须回落到 real_seq，且回落结果归一成数字"
+        );
+        // 字符串数字：解析成功后**改写成数字**再发出（NapCat 两种都吃，统一成数字）
+        assert_eq!(
+            extract_message_id(&json!({"message_id": " 55 "})),
+            json!(55)
+        );
+        assert_eq!(extract_message_id(&json!({"message_id": "0"})), Value::Null);
+        assert_eq!(extract_message_id(&json!({"message_id": ""})), Value::Null);
+        // 非数字字符串（频道类 id）原样保留，不做数字解析
+        assert_eq!(
+            extract_message_id(&json!({"message_id": "<msg_1>"})),
+            json!("<msg_1>")
+        );
+        // 负数不会被当成缺失（只有 0 是哨兵值）
+        assert_eq!(extract_message_id(&json!({"message_id": -3})), json!(-3));
+        // 浮点 message_id：既不是 i64/u64 也不是字符串 → 当成缺失
+        // （真实实现不会发浮点 id，这里是防御性降级而不是崩溃）
+        assert_eq!(extract_message_id(&json!({"message_id": 1.5})), Value::Null);
+        assert_eq!(
+            extract_message_id(&json!({"message_id": true})),
+            Value::Null
+        );
+        // 非字符串/数字的 real_seq 一律当作缺失
+        assert_eq!(extract_message_id(&json!({"real_seq": true})), Value::Null);
+        assert_eq!(extract_message_id(&json!({"real_seq": 0})), Value::Null);
+        assert_eq!(extract_message_id(&json!({"real_seq": "007"})), json!(7));
+        assert_eq!(
+            extract_message_id(&json!({"real_seq": "abc"})),
+            json!("abc"),
+            "real_seq 非数字时按字符串保留"
+        );
+        assert_eq!(extract_message_id(&json!({})), Value::Null);
+        assert_eq!(extract_message_id(&Value::Null), Value::Null);
+    }
+
+    #[test]
+    fn message_id_invalid_covers_the_whitespace_and_zero_forms() {
+        assert!(message_id_is_invalid(&Value::Null));
+        assert!(message_id_is_invalid(&json!("")));
+        assert!(message_id_is_invalid(&json!("   ")));
+        assert!(message_id_is_invalid(&json!("0")));
+        assert!(message_id_is_invalid(&json!(" 0 ")));
+        assert!(message_id_is_invalid(&json!(0)));
+        // 已知边界：只认「恰好 0」，"00" 与浮点 0.0 都会被判为有效并原样发出
+        assert!(!message_id_is_invalid(&json!("00")));
+        assert!(!message_id_is_invalid(&json!(0.0)));
+        // 容器类型没有分支覆盖 → 视为有效（extract_message_id 不会产出这种值）
+        assert!(!message_id_is_invalid(&json!({})));
+        assert!(!message_id_is_invalid(&json!([1])));
+    }
+
+    #[test]
+    fn onebot_action_ok_treats_retcode_zero_as_authoritative() {
+        // retcode==0 优先于 status：即使 status 写着 failed 也算成功。
+        // 这是为了兼容不填 status 的 OneBot 实现，但代价是
+        // 「响应里没有 retcode」会被 serde 默认成 0，从而被当成成功。
+        assert!(onebot_action_ok(0, ""));
+        assert!(onebot_action_ok(0, "failed"));
+        assert!(onebot_action_ok(1, "OK"));
+        assert!(onebot_action_ok(-1, "ok"));
+        assert!(!onebot_action_ok(1, ""));
+        assert!(!onebot_action_ok(1400, "async"));
+    }
+
+    // ==================== send_emoji_like ====================
+
+    #[tokio::test]
+    async fn send_emoji_like_skips_invalid_ids_without_touching_the_transport() {
+        let rec = Arc::new(Recorder::default());
+        let call = fake_call(Arc::clone(&rec));
+        for bad in [Value::Null, json!(0), json!(""), json!(" 0 ")] {
+            assert!(
+                !send_emoji_like(&call, 7, &bad, "100", "t1").await,
+                "{bad} 应被判为无效 id"
+            );
+        }
+        assert!(
+            rec.seen().is_empty(),
+            "无效 message_id 必须在发出之前就拦住，不能浪费一次出站调用"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_emoji_like_params_and_empty_trace_id() {
+        let rec = Arc::new(Recorder::default());
+        let call = fake_call(Arc::clone(&rec));
+        assert!(send_emoji_like(&call, 7, &json!(42), " 100 ", "t1").await);
+        let calls = rec.seen();
+        assert_eq!(calls.len(), 1);
+        let (action, params, self_id, trace_id) = &calls[0];
+        assert_eq!(action, "set_msg_emoji_like");
+        assert_eq!(self_id, &7);
+        assert_eq!(params["message_id"], json!(42));
+        // 实测：send_emoji_like **不** trim，emoji_id 原样透传；
+        // 去空格发生在调用方（maybe_send_start / finish_reactions 传
+        // `rcfg.start_emoji_id.trim()`），由
+        // `maybe_send_start_sends_exactly_once_per_trace` 锁住那条路径。
+        // 也就是说：任何新增调用点都必须自己 trim，否则会发出带空白的 emoji_id。
+        assert_eq!(params["emoji_id"], json!(" 100 "));
+        assert_eq!(params["set"], json!(true), "set:true 表示点亮");
+        // 关键：宿主自己的副作用不能带 trace_id，否则会被计入插件的发送统计
+        assert_eq!(
+            trace_id, "",
+            "必须以空 trace_id 发出，避免污染 plugin_sent 统计"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_emoji_like_maps_every_failure_shape_to_false() {
+        // 响应业务失败（retcode!=0 且 status!=ok）
+        let rec = Arc::new(Recorder::default());
+        rec.queue(Outcome::Failed);
+        let call = fake_call(Arc::clone(&rec));
+        assert!(!send_emoji_like(&call, 7, &json!(1), "100", "t1").await);
+
+        // 传输异常
+        let rec = Arc::new(Recorder::default());
+        rec.queue(Outcome::Err);
+        let call = fake_call(Arc::clone(&rec));
+        assert!(!send_emoji_like(&call, 7, &json!(1), "100", "t1").await);
+
+        // 两种失败都必须已经发出过（失败发生在对端，不是被拦住）
+        assert_eq!(rec.actions(), vec!["set_msg_emoji_like"]);
+    }
+
+    // ==================== maybe_send_start ====================
+
+    #[tokio::test]
+    async fn maybe_send_start_needs_an_effective_context_and_a_usable_config() {
+        let (store, _dir) = started_store();
+        let rec = Arc::new(Recorder::default());
+        let call = fake_call(Arc::clone(&rec));
+        let t = CommandReactionTracker::new();
+
+        // 1) 没有 trace 就没有反应
+        maybe_send_start(&call, &store, &t, "missing").await;
+        assert!(rec.seen().is_empty());
+
+        // 2) 有上下文但还没 effective
+        t.begin("t1", ctx("p", json!(1)));
+        maybe_send_start(&call, &store, &t, "t1").await;
+        assert!(rec.seen().is_empty(), "命令没被命中时不能点亮表情");
+
+        // 3) 已 effective 但配置里没有这个插件/命令
+        t.mark_effective("t1");
+        maybe_send_start(&call, &store, &t, "t1").await;
+        assert_eq!(rec.actions().len(), 1, "配置齐全时应点亮");
+
+        let (store2, _dir2) = started_store();
+        let t2 = CommandReactionTracker::new();
+        t2.begin("t2", ctx("no-such-plugin", json!(1)));
+        t2.mark_effective("t2");
+        maybe_send_start(&call, &store2, &t2, "t2").await;
+        assert_eq!(
+            rec.actions().len(),
+            1,
+            "配置缺失时必须静默跳过，不能拿默认值点亮"
+        );
+    }
+
+    #[tokio::test]
+    async fn maybe_send_start_sends_exactly_once_per_trace() {
+        let (store, _dir) = started_store();
+        let rec = Arc::new(Recorder::default());
+        let call = fake_call(Arc::clone(&rec));
+        let t = CommandReactionTracker::new();
+        t.begin("t1", ctx("p", json!(1)));
+        t.mark_effective("t1");
+
+        maybe_send_start(&call, &store, &t, "t1").await;
+        maybe_send_start(&call, &store, &t, "t1").await;
+        maybe_send_start(&call, &store, &t, "t1").await;
+
+        assert_eq!(
+            rec.actions(),
+            vec!["set_msg_emoji_like"],
+            "同一 trace 重复调用只应点亮一次"
+        );
+        let calls = rec.seen();
+        assert_eq!(calls[0].1["emoji_id"], json!("100"));
+        assert_eq!(calls[0].2, 7);
+    }
+
+    #[tokio::test]
+    async fn maybe_send_start_allows_a_retry_after_a_failed_send() {
+        let (store, _dir) = started_store();
+        let rec = Arc::new(Recorder::default());
+        rec.queue(Outcome::Err); // 第一次失败
+        let call = fake_call(Arc::clone(&rec));
+        let t = CommandReactionTracker::new();
+        t.begin("t1", ctx("p", json!(1)));
+        t.mark_effective("t1");
+
+        maybe_send_start(&call, &store, &t, "t1").await;
+        assert_eq!(rec.actions().len(), 1);
+        maybe_send_start(&call, &store, &t, "t1").await;
+        assert_eq!(
+            rec.actions().len(),
+            2,
+            "认领后发送失败必须回滚 start_sent，否则表情永久丢失"
+        );
+    }
+
+    #[tokio::test]
+    async fn maybe_send_start_respects_the_switches_and_blank_emoji() {
+        for (enabled, start_enabled, emoji, expect_call) in [
+            (false, true, "100", false),
+            (true, false, "100", false),
+            (true, true, "", false),
+            (true, true, "   ", false),
+            (true, true, "100", true),
+        ] {
+            let (store, _dir) = store_with_reaction(enabled, start_enabled, true, emoji, "200");
+            let rec = Arc::new(Recorder::default());
+            let call = fake_call(Arc::clone(&rec));
+            let t = CommandReactionTracker::new();
+            t.begin("t1", ctx("p", json!(1)));
+            t.mark_effective("t1");
+            maybe_send_start(&call, &store, &t, "t1").await;
+            assert_eq!(
+                rec.seen().len() == 1,
+                expect_call,
+                "enabled={enabled} start_enabled={start_enabled} emoji={emoji:?} 的点亮结果不符"
+            );
+        }
+    }
+
+    // ==================== finish_reactions ====================
+
+    #[tokio::test]
+    async fn finish_without_handled_or_start_sends_nothing() {
+        let (store, _dir) = started_store();
+        let rec = Arc::new(Recorder::default());
+        let call = fake_call(Arc::clone(&rec));
+        let t = CommandReactionTracker::new();
+        t.begin("t1", ctx("p", json!(1)));
+        t.mark_effective("t1"); // 过早 mark：既没 handled 也没发出 start
+
+        finish_reactions(&call, &store, &t, "t1", false).await;
+        assert!(rec.seen().is_empty(), "只标记未落地时不该点亮任何表情");
+        assert!(
+            t.take("t1").is_none(),
+            "finish 必须先 take 掉上下文，重复调用不能重复点亮"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_after_a_started_send_lights_the_end_emoji() {
+        let (store, _dir) = started_store();
+        let rec = Arc::new(Recorder::default());
+        let call = fake_call(Arc::clone(&rec));
+        let t = CommandReactionTracker::new();
+        t.begin("t1", ctx("p", json!(1)));
+        t.mark_effective("t1");
+        maybe_send_start(&call, &store, &t, "t1").await;
+        assert_eq!(rec.actions().len(), 1);
+
+        finish_reactions(&call, &store, &t, "t1", false).await;
+        let calls = rec.seen();
+        assert_eq!(calls.len(), 2, "已点亮的表情必须撤掉（end）");
+        assert_eq!(calls[0].1["emoji_id"], json!("100"));
+        assert_eq!(calls[1].1["emoji_id"], json!("200"));
+    }
+
+    #[tokio::test]
+    async fn finish_with_handled_backfills_the_start_then_end() {
+        // 只在结尾才 handled=true 的插件：start 也要补发，顺序 start → end
+        let (store, _dir) = started_store();
+        let rec = Arc::new(Recorder::default());
+        let call = fake_call(Arc::clone(&rec));
+        let t = CommandReactionTracker::new();
+        t.begin("t1", ctx("p", json!(1)));
+
+        finish_reactions(&call, &store, &t, "t1", true).await;
+        let emoji: Vec<Value> = rec.seen().iter().map(|c| c.1["emoji_id"].clone()).collect();
+        assert_eq!(
+            emoji,
+            vec![json!("100"), json!("200")],
+            "补发顺序必须 start 先于 end"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_end_only_config_skips_the_start_backfill() {
+        let (store, _dir) = store_with_reaction(true, false, true, "100", "200");
+        let rec = Arc::new(Recorder::default());
+        let call = fake_call(Arc::clone(&rec));
+        let t = CommandReactionTracker::new();
+        t.begin("t1", ctx("p", json!(1)));
+
+        finish_reactions(&call, &store, &t, "t1", true).await;
+        let emoji: Vec<Value> = rec.seen().iter().map(|c| c.1["emoji_id"].clone()).collect();
+        assert_eq!(
+            emoji,
+            vec![json!("200")],
+            "start_enabled=false 时不得补点 start"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_uses_the_message_id_captured_at_begin() {
+        // 表情必须打在触发命令的那条消息上，而不是别的会话的消息
+        let (store, _dir) = started_store();
+        let rec = Arc::new(Recorder::default());
+        let call = fake_call(Arc::clone(&rec));
+        let t = CommandReactionTracker::new();
+        t.begin("t1", ctx("p", json!("9007199254740993")));
+
+        finish_reactions(&call, &store, &t, "t1", true).await;
+        let calls = rec.seen();
+        assert_eq!(calls.len(), 2);
+        for one in &calls {
+            assert_eq!(one.1["message_id"], json!("9007199254740993"));
+            assert_eq!(one.2, 7, "self_id 必须用触发命令那个 bot 的");
+            assert_eq!(one.3, "", "表情调用不得带 trace_id");
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_is_a_noop_when_the_config_is_missing_or_disabled() {
+        let (store, _dir) = store_with_reaction(false, true, true, "100", "200");
+        let rec = Arc::new(Recorder::default());
+        let call = fake_call(Arc::clone(&rec));
+        let t = CommandReactionTracker::new();
+        t.begin("t1", ctx("p", json!(1)));
+
+        finish_reactions(&call, &store, &t, "t1", true).await;
+        assert!(
+            rec.seen().is_empty(),
+            "master switch 关闭时不该有任何出站调用"
+        );
+        // 上下文已被 take：即使配置后来打开也不会补发
+        assert!(t.take("t1").is_none());
+    }
+
+    #[tokio::test]
+    async fn finish_survives_a_failing_end_send() {
+        // end 表情失败不能 panic、也不能改变已 take 的事实
+        let (store, _dir) = started_store();
+        let rec = Arc::new(Recorder::default());
+        rec.queue(Outcome::Ok);
+        rec.queue(Outcome::Err);
+        let call = fake_call(Arc::clone(&rec));
+        let t = CommandReactionTracker::new();
+        t.begin("t1", ctx("p", json!(1)));
+        t.mark_effective("t1");
+        maybe_send_start(&call, &store, &t, "t1").await;
+
+        finish_reactions(&call, &store, &t, "t1", false).await;
+        assert_eq!(rec.actions().len(), 2);
+        assert!(t.take("t1").is_none());
+    }
+
+    #[test]
+    fn reaction_config_only_surfaces_enabled_entries() {
+        let (store, _dir) = store_with_reaction(false, true, true, "100", "200");
+        assert!(
+            reaction_config(&store, "p", "cmd").is_none(),
+            "enabled:false 必须被过滤掉"
+        );
+        assert!(reaction_config(&store, "nope", "cmd").is_none());
+        assert!(reaction_config(&store, "p", "nope").is_none());
+
+        let (store2, _dir2) = started_store();
+        let got = reaction_config(&store2, "p", "cmd").expect("启用后应能读到");
+        assert!(got.enabled);
+        assert!(got.start_enabled);
+        assert!(got.end_enabled);
+        // 注意：reaction_config 不 trim emoji，trim 只发生在发送处
+        assert_eq!(got.start_emoji_id, " 100 ");
     }
 }

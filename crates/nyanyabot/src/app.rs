@@ -731,4 +731,237 @@ mod tests {
         assert_eq!(registry.len(), 1, "只有启用的那个进了注册表");
         assert_eq!(registry.adapters()[0].kind(), ProtocolKind::Milky);
     }
+
+    // ==================== 用真实 Settings / Adapter 锁接线契约 ====================
+    //
+    // 上面那些用例故意用 FakeSettings，好处是不被真实配置字段带着走；
+    // 代价是「用户实际会写的那几行 JSON」没被覆盖。这一组换成生产类型，
+    // 锁的是「什么样的 config.json 会让哪个适配器进注册表」。
+
+    fn register_milky(raw: Value, registry: &mut ProtocolRegistry) -> Option<Arc<MilkyAdapter>> {
+        register_protocol(
+            Some(raw),
+            "milky",
+            registry,
+            |s: &MilkySettings| s.enabled,
+            |_s| {},
+            |s| Arc::new(MilkyAdapter::new(s)),
+        )
+    }
+
+    fn register_satori(raw: Value, registry: &mut ProtocolRegistry) -> Option<Arc<SatoriAdapter>> {
+        register_protocol(
+            Some(raw),
+            "satori",
+            registry,
+            |s: &SatoriSettings| s.enabled,
+            |_s| {},
+            |s| Arc::new(SatoriAdapter::new(s)),
+        )
+    }
+
+    fn register_connect(
+        raw: Value,
+        registry: &mut ProtocolRegistry,
+    ) -> Option<Arc<ConnectAdapter>> {
+        register_protocol(
+            Some(raw),
+            "connect",
+            registry,
+            |s: &ConnectSettings| s.enabled,
+            |_s| {},
+            |s| Arc::new(ConnectAdapter::new(s)),
+        )
+    }
+
+    #[test]
+    fn three_empty_sections_are_valid_and_enable_nothing() {
+        // 用户写出 `"milky": {}` 这种半截配置时：解析必须成功（struct 上有
+        // #[serde(default)]），但因为 enabled 缺省 false 而**不启用**。
+        // 这条很关键：它保证「留着空对象」不会意外开一个 0.0.0.0 的 connect 监听器。
+        let mut registry = ProtocolRegistry::new();
+        assert!(
+            register_milky(json!({}), &mut registry).is_none(),
+            "空 milky 段不该启用"
+        );
+        assert!(
+            register_satori(json!({}), &mut registry).is_none(),
+            "空 satori 段不该启用"
+        );
+        assert!(
+            register_connect(json!({}), &mut registry).is_none(),
+            "空 connect 段不该启用（否则会默认在 0.0.0.0:9443 开监听）"
+        );
+        assert!(registry.is_empty(), "三段全空时注册表里只剩不存在的适配器");
+    }
+
+    #[test]
+    fn real_adapters_register_side_by_side_in_the_documented_order() {
+        let mut registry = ProtocolRegistry::new();
+        let milky = register_milky(
+            json!({"enabled": true, "endpoint": "http://127.0.0.1:9", "self_id": 111}),
+            &mut registry,
+        );
+        let satori = register_satori(
+            json!({"enabled": true, "endpoint": "http://127.0.0.1:9", "self_id": "222"}),
+            &mut registry,
+        );
+        let connect = register_connect(
+            json!({"enabled": true, "listen_addr": "127.0.0.1:9", "peers": []}),
+            &mut registry,
+        );
+        assert!(milky.is_some() && satori.is_some() && connect.is_some());
+        assert_eq!(
+            registry
+                .adapters()
+                .iter()
+                .map(|a| a.kind())
+                .collect::<Vec<_>>(),
+            vec![
+                ProtocolKind::Milky,
+                ProtocolKind::Satori,
+                ProtocolKind::Connect
+            ],
+            "注册顺序必须与 App::new 里的三段调用一致"
+        );
+        // 三个真实适配器各自报出自己的账号，WebUI 的 /api/bots 直接依赖这点
+        assert_eq!(registry.all_bot_ids(), vec![111, 222]);
+    }
+
+    #[test]
+    fn satori_self_id_is_a_string_and_non_numeric_ids_are_hashed() {
+        // Satori 的 self_id 是字符串（Discord 雪花等），适配器构造时折叠成 i64：
+        // 数字串走 parse，非数字串走稳定哈希。这决定了插件回传 self_id 时能否命中同一个 bot。
+        let mut registry = ProtocolRegistry::new();
+        let hashed = register_satori(
+            json!({"enabled": true, "self_id": "1234567890123456789"}),
+            &mut registry,
+        )
+        .expect("应启用");
+        let numeric = hashed.bot_ids();
+        assert_eq!(numeric.len(), 1);
+        assert!(numeric[0] > 0, "折叠结果必须非 0（0 表示未知）");
+
+        // 同一份配置再建一次必须得到同一个 id，否则重启后路由会漂移
+        let mut registry2 = ProtocolRegistry::new();
+        let again = register_satori(
+            json!({"enabled": true, "self_id": "1234567890123456789"}),
+            &mut registry2,
+        )
+        .expect("应启用");
+        assert_eq!(again.bot_ids(), numeric, "字符串 self_id 的折叠必须可重现");
+
+        // 空串按未知处理（不发布幽灵账号）
+        let mut registry3 = ProtocolRegistry::new();
+        let blank = register_satori(json!({"enabled": true}), &mut registry3).expect("应启用");
+        assert!(
+            blank.bot_ids().is_empty(),
+            "未配置 self_id 时不声称持有账号"
+        );
+    }
+
+    #[tokio::test]
+    async fn enabling_without_an_endpoint_is_accepted_at_registration_time() {
+        // 已知缺口：`{"milky": {"enabled": true}}` 会成功注册一个没有 endpoint 的
+        // 适配器（启动期不校验），失败推迟到第一次调用。这里同时锁住
+        // 「失败是本地的、不会挂住」这半个契约。
+        let mut registry = ProtocolRegistry::new();
+        let adapter = register_milky(json!({"enabled": true}), &mut registry).expect("应注册");
+        assert!(adapter.bot_ids().is_empty());
+
+        let err = adapter
+            .call(0, "get_login_info", json!({}))
+            .await
+            .expect_err("空 endpoint 必须报错");
+        assert!(
+            err.to_string().contains("milky endpoint is empty"),
+            "错误必须直指缺 endpoint，实际 {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_native_escape_hatch_reaches_the_right_real_adapter() {
+        // `native:<proto>.<action>` 必须落到对应协议的真实适配器；
+        // 两个适配器都会失败，但**失败原因是各自专属的**，因此可用来证明路由正确。
+        let mut registry = ProtocolRegistry::new();
+        register_milky(json!({"enabled": true, "endpoint": ""}), &mut registry)
+            .expect("milky 应注册");
+        register_connect(json!({"enabled": true}), &mut registry).expect("connect 应注册");
+
+        let milky_err = registry
+            .call(0, "native:milky.GetGroupList", json!({}))
+            .await
+            .expect_err("原生调用应把适配器错误透传出来");
+        assert!(
+            milky_err.to_string().contains("milky endpoint"),
+            "应是 milky 的报错，实际 {milky_err}"
+        );
+
+        let connect_err = registry
+            .call(0, "native:connect.ping", json!({}))
+            .await
+            .expect_err("未建立链路时应报错");
+        assert!(
+            connect_err.to_string().contains("connect: no active link"),
+            "应是 connect 的报错，实际 {connect_err}"
+        );
+
+        // 显式指定协议种类的同一条路必须给出同样的结论
+        let by_kind = registry
+            .call_native(ProtocolKind::Connect, 0, "ping", json!({}))
+            .await
+            .expect_err("显式原生调用同样透传");
+        assert!(by_kind.to_string().contains("no active link"), "{by_kind}");
+    }
+
+    #[test]
+    fn a_mis_typed_real_section_disables_only_that_protocol() {
+        // 混合三份真实配置：milky 合法、satori 字段类型写错、connect 是字符串。
+        // 每个协议槽必须互不影响（这是 register_protocol 逐段调用的意义）。
+        let mut registry = ProtocolRegistry::new();
+        assert!(
+            register_milky(
+                json!({"enabled": true, "endpoint": "http://127.0.0.1:9", "self_id": 5}),
+                &mut registry
+            )
+            .is_some()
+        );
+        assert!(
+            register_satori(json!({"enabled": "true"}), &mut registry).is_none(),
+            "enabled 写成字符串应判为无效配置"
+        );
+        assert!(
+            register_connect(json!("not an object"), &mut registry).is_none(),
+            "整段写成一坨字符串应判为无效配置"
+        );
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.all_bot_ids(), vec![5]);
+    }
+
+    #[test]
+    fn connect_section_rejects_a_malformed_peer_list_without_disabling_everything() {
+        // peers 里的一条写坏不影响解析（key_id/public_key/psk 都是 String），
+        // 坏材料在握手期才被拒；但 peers 整段类型写错会让 connect 段解析失败。
+        let mut registry = ProtocolRegistry::new();
+        let adapter = register_connect(
+            json!({
+                "enabled": true,
+                "peers": [{"key_id": "zz", "public_key": "?", "psk": "?"}],
+            }),
+            &mut registry,
+        )
+        .expect("材料内容不影响配置解析");
+        assert_eq!(adapter.settings().peers.len(), 1);
+
+        let mut registry2 = ProtocolRegistry::new();
+        assert!(
+            register_connect(
+                json!({"enabled": true, "peers": [{"key_id": 1}]}),
+                &mut registry2
+            )
+            .is_none(),
+            "key_id 写成数字应判为无效配置"
+        );
+        assert!(registry2.is_empty());
+    }
 }

@@ -379,4 +379,297 @@ mod tests {
             Value::Null
         );
     }
+
+    // ==================== 归一化入口的边界 ====================
+
+    #[test]
+    fn action_is_trimmed_before_dispatch() {
+        // action 名来自插件/REST，可能带空白；带空白的已知 action 仍须归一化，
+        // 否则插件会拿到 Milky 原生形状（键名不同 → 静默读到 undefined）。
+        let got = shape_onebot_data("  get_login_info ", json!({"uin": 1, "nickname": "n"}));
+        assert_eq!(got["user_id"], json!(1));
+        assert_eq!(got["nickname"], json!("n"));
+        // 空 action 与全空白都算「未覆盖」，原样透传
+        let data = json!({"uin": 1});
+        assert_eq!(shape_onebot_data("", data.clone()), data);
+        assert_eq!(shape_onebot_data("   ", data.clone()), data);
+    }
+
+    #[test]
+    fn only_literal_null_is_treated_as_a_failure_response() {
+        // 失败保护的判据是 `data.is_null()`。空对象 **不** 是 null，
+        // 于是仍会被摊成一份全零的「成功形状」——这是已知边界：
+        // 协议端如果用 `{}` 表示失败，上层只能靠 retcode 判断，不能靠 data。
+        let shaped = shape_onebot_data("get_group_info", json!({}));
+        assert_eq!(
+            shaped,
+            json!({"group_id": 0, "group_name": "", "member_count": 0, "max_member_count": 0})
+        );
+        // 而 null 必须一个字段都不造
+        assert!(shape_onebot_data("get_login_info", Value::Null).is_null());
+        // 非对象、非 null 的畸形 data 也不会 panic：`.get(key)` 在标量/数组上
+        // 一律返回 None，于是所有字段都落到零值（不是把整个 payload 当字符串塞进去）
+        assert_eq!(
+            shape_onebot_data("get_login_info", json!("oops")),
+            json!({"user_id": 0, "nickname": ""})
+        );
+        assert_eq!(
+            shape_onebot_data("send_msg", json!([1, 2])),
+            json!({"message_id": 0})
+        );
+    }
+
+    // ==================== 取数原语 ====================
+
+    #[test]
+    fn pick_int_coercions_and_the_float_data_loss() {
+        assert_eq!(int_of(&json!({"v": 12}), "v"), 12);
+        assert_eq!(int_of(&json!({"v": "12"}), "v"), 12, "字符串 id 要能吃下");
+        assert_eq!(int_of(&json!({"v": " 12 "}), "v"), 12);
+        assert_eq!(int_of(&json!({"v": "abc"}), "v"), 0);
+        assert_eq!(
+            int_of(&json!({"v": "1e3"}), "v"),
+            0,
+            "非十进制一律 0，不做浮点解析"
+        );
+        // 已知数据丢失：浮点既不是 i64 也不是 u64 → 0（不是四舍五入）
+        assert_eq!(int_of(&json!({"v": 12.0}), "v"), 0);
+        assert_eq!(int_of(&json!({"v": 12.9}), "v"), 0);
+        // 布尔/null/容器 → 0
+        for v in [json!(true), Value::Null, json!([]), json!({})] {
+            assert_eq!(int_of(&json!({"v": v}), "v"), 0, "{v} 应降级为 0");
+        }
+        // 超出 i64 的 u64 走 `as i64` 回绕成负数，而不是报错
+        assert_eq!(int_of(&json!({"v": u64::MAX}), "v"), -1);
+        assert_eq!(int_of(&json!({"v": i64::MAX}), "v"), i64::MAX);
+        // 键缺失
+        assert_eq!(int_of(&json!({}), "v"), 0);
+        assert_eq!(int_of(&Value::Null, "v"), 0);
+    }
+
+    #[test]
+    fn pick_text_stringifies_unexpected_types_instead_of_dropping_them() {
+        assert_eq!(text_of(&json!({"k": "abc"}), "k"), "abc");
+        // 数字昵称（协议端偶尔会这么给）用 Display 转字符串，不丢
+        assert_eq!(text_of(&json!({"k": 123}), "k"), "123");
+        assert_eq!(text_of(&json!({"k": true}), "k"), "true");
+        // 容器类型会被 JSON 化成一行文本 —— 形状怪但不 panic、不丢字段
+        assert_eq!(text_of(&json!({"k": [1, 2]}), "k"), "[1,2]");
+        // 显式 null 与缺失都归空串；而字符串 "null" 保持原样（不能被当成 null）
+        assert_eq!(text_of(&json!({"k": null}), "k"), "");
+        assert_eq!(text_of(&json!({}), "k"), "");
+        assert_eq!(text_of(&json!({"k": "null"}), "k"), "null");
+        assert_eq!(text_of(&json!({"k": ""}), "k"), "");
+    }
+
+    #[test]
+    fn list_at_accepts_wrapped_bare_and_malformed_shapes() {
+        // 包装形态
+        let wrapped = json!({"groups": [{"group_id": 1}]});
+        assert_eq!(list_at(&wrapped, "groups").len(), 1);
+        // 直接就是数组
+        let bare = json!([{"group_id": 1}, {"group_id": 2}]);
+        assert_eq!(list_at(&bare, "groups").len(), 2);
+        // 包装键存在但不是数组：不会退回去把对象当一个元素，而是空表
+        let wrong_key = json!({"groups": {"group_id": 1}});
+        assert!(list_at(&wrong_key, "groups").is_empty());
+        // 完全无关的形状
+        assert!(list_at(&json!("x"), "groups").is_empty());
+        assert!(list_at(&Value::Null, "groups").is_empty());
+        assert!(list_at(&json!({}), "groups").is_empty());
+    }
+
+    // ==================== 展平与兜底 ====================
+
+    #[test]
+    fn group_info_falls_back_to_the_payload_itself() {
+        // 有 group 包装 → 用包装内对象
+        let wrapped = shape_onebot_data(
+            "get_group_info",
+            json!({"group": {"group_id": 5, "group_name": "g"}, "group_id": 999}),
+        );
+        assert_eq!(wrapped["group_id"], json!(5), "包装内层优先");
+        // group 不是对象（畸形）→ 退回用整个 data，而不是报错或产出 null
+        let flat = shape_onebot_data("get_group_info", json!({"group_id": 7, "group_name": "f"}));
+        assert_eq!(flat["group_id"], json!(7));
+        let broken = shape_onebot_data(
+            "get_group_info",
+            json!({"group": "nope", "group_id": 8, "group_name": "b"}),
+        );
+        assert_eq!(broken["group_id"], json!(8), "group 非对象时退回 data 本体");
+        // 未知多余字段一律被裁掉：只输出 OneBot 的四个键
+        assert_eq!(
+            flat.as_object()
+                .expect("应是对象")
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["group_id", "group_name", "max_member_count", "member_count"]
+        );
+    }
+
+    #[test]
+    fn malformed_list_items_degrade_to_zeros_instead_of_panicking() {
+        let got = shape_onebot_data(
+            "get_group_list",
+            json!({"groups": [null, 5, "x", {"group_id": "11", "group_name": 22}]}),
+        );
+        let arr = got.as_array().expect("必须是数组");
+        assert_eq!(arr.len(), 4, "坏元素被零值化而不是被丢掉，数组下标保持稳定");
+        assert_eq!(
+            arr[0],
+            json!({"group_id": 0, "group_name": "", "member_count": 0, "max_member_count": 0})
+        );
+        assert_eq!(arr[3]["group_id"], json!(11));
+        assert_eq!(arr[3]["group_name"], json!("22"), "数字群名转字符串");
+    }
+
+    #[test]
+    fn member_role_falls_back_to_the_least_privileged_value() {
+        // 权限字段只能收紧不能放宽：任何无法识别的取值（含缺失、大小写、垃圾值）
+        // 都必须落到 member，否则插件会误判出「这是群主」的授权结果。
+        for (role, want) in [
+            ("owner", "owner"),
+            ("OWNER", "owner"),
+            ("Admin", "admin"),
+            ("", "member"),
+            ("visitor", "member"),
+            ("creator", "member"),
+            ("owner ", "member"), // 带空白不认，宁严勿松
+        ] {
+            let got = shape_onebot_data(
+                "get_group_member_info",
+                json!({"member": {"user_id": 1, "role": role}}),
+            );
+            assert_eq!(got["role"], json!(want), "role={role:?}");
+        }
+        // 非字符串 role
+        let got = shape_onebot_data(
+            "get_group_member_info",
+            json!({"member": {"user_id": 1, "role": 1}}),
+        );
+        assert_eq!(
+            got["role"],
+            json!("member"),
+            "数字 role 不能猜成 owner/admin"
+        );
+        // 完全缺失 member 包装
+        let got = shape_onebot_data("get_group_member_info", json!({"user_id": 1}));
+        assert_eq!(got["role"], json!("member"));
+    }
+
+    // ==================== get_msg 的场景分派 ====================
+
+    #[test]
+    fn message_scene_drives_message_type_and_group_id() {
+        // group：group_id 取 peer_id
+        let got = shape_onebot_data(
+            "get_msg",
+            json!({"message": {"message_scene": "group", "peer_id": 111, "sender_id": 2,
+                               "message_seq": 9, "time": 100, "segments": [],
+                               "group_member": {"nickname": "n", "card": "c", "role": "admin"}}}),
+        );
+        assert_eq!(got["message_type"], json!("group"));
+        assert_eq!(got["group_id"], json!(111));
+        assert_eq!(got["user_id"], json!(2));
+        assert_eq!(got["message_id"], json!(9), "message_seq → message_id");
+        assert_eq!(got["sender"]["role"], json!("admin"));
+        assert_eq!(got["sender"]["card"], json!("c"));
+        assert_eq!(got["sender"]["user_id"], json!(2));
+
+        // temp：是私聊，但要把来源群带上
+        let got = shape_onebot_data(
+            "get_msg",
+            json!({"message": {"message_scene": "temp", "sender_id": 3, "peer_id": 555,
+                               "group": {"group_id": 777}, "segments": []}}),
+        );
+        assert_eq!(got["message_type"], json!("private"));
+        assert_eq!(
+            got["group_id"],
+            json!(777),
+            "temp 的 group_id 来自嵌套 group，而不是 peer_id"
+        );
+        assert_eq!(
+            got["sender"],
+            json!({"user_id": 3, "nickname": "", "card": "", "role": ""}),
+            "temp 不带发送者资料，昵称必须留空而不是从别处冒充"
+        );
+
+        // friend：私聊，昵称来自 friend
+        let got = shape_onebot_data(
+            "get_msg",
+            json!({"message": {"message_scene": "friend", "sender_id": 4,
+                               "friend": {"nickname": "好友"}, "segments": []}}),
+        );
+        assert_eq!(got["message_type"], json!("private"));
+        assert_eq!(got["group_id"], json!(0), "私聊没有群号");
+        assert_eq!(got["sender"]["nickname"], json!("好友"));
+        assert_eq!(got["sender"]["card"], json!(""), "私聊 sender 不该有群名片");
+
+        // 未知场景按私聊处理（不丢消息），且不会误带 group
+        let got = shape_onebot_data(
+            "get_msg",
+            json!({"message": {"message_scene": "channel", "peer_id": 9, "sender_id": 5,
+                               "segments": []}}),
+        );
+        assert_eq!(got["message_type"], json!("private"));
+        assert_eq!(got["group_id"], json!(0), "未知场景不得把 peer_id 当群号");
+        // scene 缺失同样落到私聊
+        let got = shape_onebot_data("get_msg", json!({"message": {"sender_id": 6}}));
+        assert_eq!(got["message_type"], json!("private"));
+        assert_eq!(got["time"], json!(0));
+        assert_eq!(
+            got["message"],
+            json!([]),
+            "segments 缺失给空数组而不是 null"
+        );
+        assert_eq!(got["raw_message"], json!(""));
+    }
+
+    #[test]
+    fn message_without_the_wrapper_and_with_malformed_segments() {
+        // 没有 message 包装时直接用 data 本体
+        let got = shape_onebot_data(
+            "get_msg",
+            json!({"message_scene": "group", "peer_id": 1, "sender_id": 2, "segments": []}),
+        );
+        assert_eq!(got["message_type"], json!("group"));
+        // message 是非对象（畸形）→ 退回 data 本体
+        let got = shape_onebot_data(
+            "get_msg",
+            json!({"message": "x", "message_scene": "group", "peer_id": 3}),
+        );
+        assert_eq!(got["group_id"], json!(3));
+        // segments 不是数组 → 空数组
+        let got = shape_onebot_data(
+            "get_msg",
+            json!({"message_scene": "friend", "segments": {"type": "text"}}),
+        );
+        assert_eq!(got["message"], json!([]));
+        // group 场景但缺 group_member：sender 用空资料 + member 兜底
+        let got = shape_onebot_data(
+            "get_msg",
+            json!({"message_scene": "group", "peer_id": 1, "sender_id": 2}),
+        );
+        assert_eq!(
+            got["sender"],
+            json!({"user_id": 2, "nickname": "", "card": "", "role": "member"})
+        );
+    }
+
+    #[test]
+    fn user_profile_never_invents_a_user_id() {
+        // Milky 的 GetUserProfileOutput 里没有 user_id：只能留 0，
+        // 不能拿 nickname 之类的东西凑数（否则插件会把 0 当成真实 QQ 号）。
+        let got = shape_onebot_data(
+            "get_stranger_info",
+            json!({"nickname": "n", "sex": "male", "age": 18, "uin": 12345}),
+        );
+        assert_eq!(got["user_id"], json!(0), "uin 不会被当成 user_id 的替身");
+        assert_eq!(got["nickname"], json!("n"));
+        assert_eq!(got["sex"], json!("male"));
+        assert_eq!(got["age"], json!(18));
+        let got = shape_onebot_data("get_stranger_info", json!({"user_id": "77"}));
+        assert_eq!(got["user_id"], json!(77), "协议端真给了 user_id 才用它");
+        assert_eq!(got["age"], json!(0));
+    }
 }
