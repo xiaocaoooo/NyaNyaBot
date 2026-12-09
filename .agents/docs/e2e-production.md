@@ -188,11 +188,21 @@ identified 晚于 hello 竞态 | 握手瞬间 hello 赶不上异步 identified �
    且按沙盒目录归因 `lsof +D <sandbox> -a -d cwd` → 存活进程 0。
    同一套组杀后来也提进了共用的 `ManagedProc`（见 §六.9），**28 个场景全覆盖**。
 6. **`scenario_` 前缀是机检口径，不是风格**：`ci-test.sh` 第 3 层用
-   `--skip scenario_` 排除黑盒场景、只在 3.5 层跑，且场景数由
-   `grep -c '^async fn scenario_'` 现场算。因此①测试入口必须以 `scenario_` 开头
+   `--skip scenario_` 排除黑盒场景、只在 3.5 层跑。场景数**唯一权威口径**是
+   `cargo test -p nyanyabot --test e2e_full -- --list | grep -c ': test$'`
+   （**不要再用 grep 数函数名**，见下方教训）。因此①测试入口必须以 `scenario_` 开头
    ②**helper 绝不能**以 `scenario_` 开头（`scenario_lifecycle.rs` 的
    `scenario_reversews_pump`、`scenario_reversews.rs` 的 `scenario_body` 已经害
    人误判过「有场景没登记」）。新 helper 用 `drive_*` / `body_*` 命名。
+
+   > **为什么口径换掉了（2026-12-09，提交 `fe754ab`）**：本节原本写「场景数由
+   > `grep -c '^async fn scenario_'` 现场算」——上面①②两条禁令就是为它服务的。实际
+   > 连续算错两次：按整个目录数函数名得 **30**（正是被那两个 helper 多算），改数测试注解
+   > 又得 **29**（多算了 `rig.rs:28` **文档注释里**那句「专用于 main.rs 的
+   > `#[tokio::test]` 入口」——而那句注释本身正是在提醒别误判）。真值 **28**，
+   > 与 `test result: ok. 28 passed` 对齐。
+   > **教训**：①②两条命名纪律依然有效（`--skip` 仍依赖前缀），但**计数不能再交给
+   > 正则**——「看起来在现场计算」的计数最容易骗人，因为它形式上是对的。
 7. **新建 .rs 必须立刻 `mod` 声明**：没进 mod 的文件一行都不编译、`cargo test`
    统计里也看不见，写多少都是零。每次新建文件跑
    `python3 scripts/check-orphan-rs.py crates/nyanyabot`（已接进 ci-test.sh 第 0 层）。
