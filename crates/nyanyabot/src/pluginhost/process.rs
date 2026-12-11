@@ -1452,7 +1452,10 @@ mod tests_gaps {
     use std::collections::HashSet;
 
     /// 只改休眠相关的两个控制位，其余走默认。
-    fn ctrl(enable_sleep: Option<bool>, sleep_timeout: Option<i32>) -> crate::config::PluginControl {
+    fn ctrl(
+        enable_sleep: Option<bool>,
+        sleep_timeout: Option<i32>,
+    ) -> crate::config::PluginControl {
         crate::config::PluginControl {
             enable_sleep,
             sleep_timeout,
@@ -1490,8 +1493,7 @@ mod tests_gaps {
             global_sleep_timeout: 30,
             ..Default::default()
         };
-        cfg.plugin_controls
-            .insert("p".into(), ctrl(None, Some(5)));
+        cfg.plugin_controls.insert("p".into(), ctrl(None, Some(5)));
         // 锁住「按插件配置优先于全局」。反向回归（先判 global）会让用户的单插件
         // 配置静默失效：他写了 sleep_timeout=5 却仍然是 30 秒后睡。
         assert_eq!(sleep_timeout_for(&cfg, "p"), 5);
@@ -1504,8 +1506,7 @@ mod tests_gaps {
             ..Default::default()
         };
         // 只对 q 做了配置，p 完全没配 → p 必须吃全局值。
-        cfg.plugin_controls
-            .insert("q".into(), ctrl(None, Some(5)));
+        cfg.plugin_controls.insert("q".into(), ctrl(None, Some(5)));
         assert_eq!(sleep_timeout_for(&cfg, "p"), 30);
     }
 
@@ -1528,8 +1529,7 @@ mod tests_gaps {
         // 配置注释（config/mod.rs:567）写明「None or 0 = use global」，实现里的
         // `v > 0` 就是这个语义。锁死它：若哪天改成 `v >= 0`，用户填 0 想表达的
         // 「立刻睡」会被接受，插件在第一条消息到达前就睡掉了。
-        cfg.plugin_controls
-            .insert("p".into(), ctrl(None, Some(0)));
+        cfg.plugin_controls.insert("p".into(), ctrl(None, Some(0)));
         assert_eq!(sleep_timeout_for(&cfg, "p"), 30);
     }
 
@@ -1539,8 +1539,7 @@ mod tests_gaps {
             global_sleep_timeout: 0,
             ..Default::default()
         };
-        cfg.plugin_controls
-            .insert("p".into(), ctrl(None, Some(-1)));
+        cfg.plugin_controls.insert("p".into(), ctrl(None, Some(-1)));
         // 负数是脏配置。必须落回兜底 60，而不是 `v as i64` 原样透传 ——
         // 透传会让 timeout 立刻到期，插件被反复唤醒/杀死，日志刷屏。
         assert_eq!(sleep_timeout_for(&cfg, "p"), 60);
@@ -1615,8 +1614,14 @@ mod tests_gaps {
         // 环里谁都排不出来：必须一个都不加载 + 两个都被明确拒绝。
         assert_eq!(order, Vec::<String>::new());
         assert_eq!(rejected.len(), 2);
-        assert_eq!(rejected.get("a").map(String::as_str), Some("dependency cycle"));
-        assert_eq!(rejected.get("b").map(String::as_str), Some("dependency cycle"));
+        assert_eq!(
+            rejected.get("a").map(String::as_str),
+            Some("dependency cycle")
+        );
+        assert_eq!(
+            rejected.get("b").map(String::as_str),
+            Some("dependency cycle")
+        );
     }
 
     #[test]
@@ -1738,10 +1743,7 @@ mod tests_gaps {
         // 现有 3 测全用非 0 的 message_id，从没走过 `direct != 0` 的 else。
         // OneBot 在某些事件里就是回 message_id: 0，此时 seq 才是可用坐标。
         let data = json!({"message_id": 0, "seq": 5});
-        assert_eq!(
-            resolve_message_fields(&data),
-            (5i64, "5".to_string())
-        );
+        assert_eq!(resolve_message_fields(&data), (5i64, "5".to_string()));
     }
 
     #[test]
@@ -1755,10 +1757,7 @@ mod tests_gaps {
     #[test]
     fn resolve_message_fields_empty_payload_is_zeroed() {
         // 兜底必须是 (0, "")，不能 panic / 不能是 (0, "0")。
-        assert_eq!(
-            resolve_message_fields(&json!({})),
-            (0i64, String::new())
-        );
+        assert_eq!(resolve_message_fields(&json!({})), (0i64, String::new()));
     }
 
     // --- read_readiness ------------------------------------------------------

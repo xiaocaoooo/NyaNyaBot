@@ -482,3 +482,82 @@ list_plugin_executables -> files=0
 `clippy --all-targets -D warnings` / `verify-prod-untouched.py` / `git diff --numstat`。
 
 **注意：本报告是 `.md`，写完它不会改变 `process.rs` 的指纹。**
+
+---
+
+## 10. 追加：协调者在我收尾期间提交了，导致 `verify-prod-untouched.py` 变成**假绿**
+
+我在给出停手指纹后跑最后一轮确认时，`verify-prod-untouched.py` 的输出从
+
+```
+OK: 已核对 1 个改动 .rs 文件 —— 剥离 #[cfg(test)] 后生产代码与 HEAD 逐字节一致
+```
+
+变成了
+
+```
+OK: 已核对 0 个改动 .rs 文件 —— 剥离 #[cfg(test)] 后生产代码与 HEAD 逐字节一致
+```
+
+**RC 仍是 0，但基数从 1 掉到 0 —— 这是一个无意义的绿灯。**
+
+### 原因（不是我 commit 的）
+
+`reflog` 与 `git log` 显示协调者在此期间提交了本次交付：
+
+```
+792bd53 HEAD@{0}: commit: test(host): pluginhost/process.rs 补 28 个测试，锁住私有 helper 的真实故障
+f68c32e HEAD@{1}: commit: test(plugins): 六个插件 crate 补 96 个测试 …
+```
+
+`scripts/verify-prod-untouched.py:22` 的取文件方式是
+
+```python
+["git", "-C", REPO, "diff", "--name-only", "--", "*/src/*", "src/*"]
+```
+
+即 **工作树 vs 索引/HEAD** 的差异。提交之后工作树干净 → 匹配 0 个文件 →
+脚本一个都没比对就报了 OK。
+
+**我全程没有执行任何 git 写操作**（不 commit / 不 add / 不 stash），
+这条约束我遵守了；提交是协调者的动作，不是我的越界。
+
+### 复跑时必须用的正确基线
+
+提交之后，任何「和 HEAD 比」的口径都会退化成自我比对。必须显式用**提交前的基线 `f68c32e`**：
+
+```
+$ git diff --numstat f68c32e 792bd53 -- crates/nyanyabot/src/pluginhost/process.rs
+477	0	crates/nyanyabot/src/pluginhost/process.rs
+
+$ git show --stat 792bd53
+ .agents/docs/testing-round-8-pluginhost-process.md | 484 +++++++++++++++++++++
+ crates/nyanyabot/src/pluginhost/process.rs         | 477 ++++++++++++++++++++
+ 2 files changed, 961 insertions(+)        ← 961 insertions，0 deletions
+
+$ git show "f68c32e:crates/nyanyabot/src/pluginhost/process.rs" | head -1425 > /tmp/base1425.txt
+$ head -1425 crates/nyanyabot/src/pluginhost/process.rs > /tmp/now1425.txt
+$ cmp /tmp/base1425.txt /tmp/now1425.txt
+OK: 相对 f68c32e，原 1425 行仍逐字节一致
+```
+
+`792bd53` 的 commit 本身也印证了删除列为 0：**`2 files changed, 961 insertions(+)`，
+没有一个 `deletions` 字样**。
+
+### 给工具的一条建议（我**没有**改脚本，只是提出）
+
+`verify-prod-untouched.py` 在「匹配到 0 个改动 src 文件」时应该**显式区分两种情况**：
+真的没改动，还是改动已经被提交进 HEAD 了。后者应报 `SKIP/NA` 而不是 `OK`，
+否则「已经提交」会让这道门槛静默失效 —— 和本仓库已经修过的
+`9f61878`（孤儿检查器被传非 crate 根时不再判 OK）是**同一类假绿**。
+这条值得进协调者那份「门槛必须带基数」的清单。
+
+### 本次追加的影响范围
+
+本节只改了 **`.md`**（本报告）。`process.rs` 未被触碰，指纹仍是
+
+```
+06c7d4bd013d1bc3575a7605ea20458975718a670a833ab2c84b0b3e7a6ba9cc
+```
+
+与变异前的 pristine 备份逐字节相同（`cmp` 见 §5），也与协调者提交进 `792bd53` 的版本相同。
