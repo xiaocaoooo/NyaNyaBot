@@ -1423,3 +1423,480 @@ mod tests {
         assert_eq!(sleep_timeout_for(&cfg, "p"), 0);
     }
 }
+
+// ===========================================================================
+// 第八轮铺量（pluginhost/process.rs）
+// ===========================================================================
+//
+// 本节只钉 `mod process` 里**私有的纯函数**。为什么必须放在这里而不是 tests/：
+// `pluginhost/mod.rs:3` 是 `mod process;`（私有模块），下列函数一律无 `pub`，
+// 集成测试在语言层面就调不到 —— `tests/` 下 7 个引用 `PluginHost` 的文件
+// 只能走 `pub use process::PluginHost` 这条重导出，碰不到这些 helper。
+//
+// 已核对的覆盖归属（基数见 .agents/docs/testing-round-8-pluginhost-process.md）：
+//   * 上面 `mod tests` 的 13 测只覆盖 instance_ids_for / is_onebot_only_plugin /
+//     resolve_message_fields / resolve_dependency_order / sleep_timeout_for，
+//     且 sleep_timeout_for 只测了 `enable_sleep=false` **一条**分支。
+//   * `tests/plugin_grpc_subprocess.rs` 的 9 个重量级子进程测试只能造两种异常
+//     进程：「立刻退出」和「永不输出 readiness」，所以 read_readiness 的
+//     「首行不是 JSON」「首行 JSON 缺字段」两条分支无法从那里到达。
+//   * `list_plugin_executables` 的唯一生产调用方是 `load_dir`，而 `load_dir`
+//     在 crates/nyanyabot/tests/ 全部 41 个 .rs 里出现 0 次（真实启动只在
+//     `main.rs:21` 调它）。所以这个函数此前**完全无人看守**。
+//
+// 每条断言锁的是「用户会看见什么故障」，不是「调用过某个函数」。
+#[cfg(test)]
+mod tests_gaps {
+    use super::*;
+    use nyanyabot_proto::Descriptor;
+    use std::collections::HashSet;
+
+    /// 只改休眠相关的两个控制位，其余走默认。
+    fn ctrl(enable_sleep: Option<bool>, sleep_timeout: Option<i32>) -> crate::config::PluginControl {
+        crate::config::PluginControl {
+            enable_sleep,
+            sleep_timeout,
+            ..Default::default()
+        }
+    }
+
+    fn loaded_ids(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn desc(plugin_id: &str, deps: &[&str]) -> Descriptor {
+        Descriptor {
+            plugin_id: plugin_id.to_string(),
+            dependencies: deps.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn descs_of(items: &[(&str, &[&str])]) -> HashMap<String, Descriptor> {
+        let mut map = HashMap::new();
+        for (id, deps) in items {
+            map.insert((*id).to_string(), desc(id, deps));
+        }
+        map
+    }
+
+    // --- sleep_timeout_for ---------------------------------------------------
+    // 故障形状：插件该睡不睡 → 六个插件常驻内存/CPU；插件不该睡却睡了 →
+    // 用户发的第一条消息要多等一次「唤醒 + gRPC 握手」，表现为偶发慢回复。
+
+    #[test]
+    fn sleep_timeout_per_plugin_override_beats_global() {
+        let mut cfg = AppConfig {
+            global_sleep_timeout: 30,
+            ..Default::default()
+        };
+        cfg.plugin_controls
+            .insert("p".into(), ctrl(None, Some(5)));
+        // 锁住「按插件配置优先于全局」。反向回归（先判 global）会让用户的单插件
+        // 配置静默失效：他写了 sleep_timeout=5 却仍然是 30 秒后睡。
+        assert_eq!(sleep_timeout_for(&cfg, "p"), 5);
+    }
+
+    #[test]
+    fn sleep_timeout_global_used_for_plugin_without_control() {
+        let mut cfg = AppConfig {
+            global_sleep_timeout: 30,
+            ..Default::default()
+        };
+        // 只对 q 做了配置，p 完全没配 → p 必须吃全局值。
+        cfg.plugin_controls
+            .insert("q".into(), ctrl(None, Some(5)));
+        assert_eq!(sleep_timeout_for(&cfg, "p"), 30);
+    }
+
+    #[test]
+    fn sleep_timeout_defaults_to_60_when_global_is_zero() {
+        let cfg = AppConfig::default();
+        // `global_sleep_timeout` 的 Default 是 0（config/mod.rs:155），所以这条
+        // 走的是函数末尾的兜底常量 60。它是唯一防止「0 = 永不休眠 / 立刻休眠」
+        // 语义歧义把插件全灭的护栏：改动这个 60 会让所有未配置的用户行为漂移。
+        assert_eq!(cfg.global_sleep_timeout, 0);
+        assert_eq!(sleep_timeout_for(&cfg, "any.plugin"), 60);
+    }
+
+    #[test]
+    fn sleep_timeout_per_plugin_zero_falls_back_to_global() {
+        let mut cfg = AppConfig {
+            global_sleep_timeout: 30,
+            ..Default::default()
+        };
+        // 配置注释（config/mod.rs:567）写明「None or 0 = use global」，实现里的
+        // `v > 0` 就是这个语义。锁死它：若哪天改成 `v >= 0`，用户填 0 想表达的
+        // 「立刻睡」会被接受，插件在第一条消息到达前就睡掉了。
+        cfg.plugin_controls
+            .insert("p".into(), ctrl(None, Some(0)));
+        assert_eq!(sleep_timeout_for(&cfg, "p"), 30);
+    }
+
+    #[test]
+    fn sleep_timeout_per_plugin_negative_falls_back_to_default() {
+        let mut cfg = AppConfig {
+            global_sleep_timeout: 0,
+            ..Default::default()
+        };
+        cfg.plugin_controls
+            .insert("p".into(), ctrl(None, Some(-1)));
+        // 负数是脏配置。必须落回兜底 60，而不是 `v as i64` 原样透传 ——
+        // 透传会让 timeout 立刻到期，插件被反复唤醒/杀死，日志刷屏。
+        assert_eq!(sleep_timeout_for(&cfg, "p"), 60);
+    }
+
+    #[test]
+    fn sleep_timeout_enable_sleep_true_still_resolves_value() {
+        let mut cfg = AppConfig {
+            global_sleep_timeout: 0,
+            ..Default::default()
+        };
+        cfg.plugin_controls
+            .insert("p".into(), ctrl(Some(true), None));
+        // 显式 enable_sleep=Some(true) 必须等价于「没配」，不能因为
+        // `.unwrap_or(true)` 写成 `.unwrap_or(false)` 之类而退化成 0。
+        assert_eq!(sleep_timeout_for(&cfg, "p"), 60);
+    }
+
+    // --- deps_ready ----------------------------------------------------------
+    // 故障形状：依赖判定错 → load_dir/load_exec 里 `if !deps_ready(..)` 直接拒绝
+    // 注册（process.rs:351/435），用户在插件列表里看见它「加载失败：依赖未就绪」，
+    // 但配置看起来完全正确。
+
+    #[test]
+    fn deps_ready_accepts_multi_instance_provider() {
+        // 依赖按 base id 声明，实际加载的是 `base@cdn` 实例 —— 注释里点名的场景。
+        assert!(deps_ready(
+            &[("external.screenshot").to_string()],
+            &loaded_ids(&["external.screenshot@cdn"])
+        ));
+        // 同 base 也在多实例之后仍要成立
+        assert!(deps_ready(
+            &["external.screenshot".to_string()],
+            &loaded_ids(&["other", "external.screenshot@x"])
+        ));
+    }
+
+    #[test]
+    fn deps_ready_does_not_match_bare_prefix_without_at() {
+        // 边界：`external.screenshot` 的 provider 不能是 `external.screenshotter`。
+        // 若把 `format!("{d}@")` 的 @ 去掉，这个近似名就会被当成已就绪，
+        // 于是真正缺依赖的插件被放行，运行期 invoke 才报「插件不存在」。
+        assert!(!deps_ready(
+            &["external.screenshot".to_string()],
+            &loaded_ids(&["external.screenshotter"])
+        ));
+        assert!(!deps_ready(
+            &["external.screenshot".to_string()],
+            &loaded_ids(&["external"])
+        ));
+    }
+
+    #[test]
+    fn deps_ready_requires_every_declared_dep() {
+        let deps = vec!["a".to_string(), "b".to_string()];
+        // 只满足一半必须判 false。`all()` 写成 `any()` 的话，缺依赖的插件
+        // 会在启动阶段被接受，用户看到的是它偶尔能跑、偶尔报错。
+        assert!(!deps_ready(&deps, &loaded_ids(&["a"])));
+        assert!(deps_ready(&deps, &loaded_ids(&["a", "b"])));
+    }
+
+    // --- resolve_dependency_order -------------------------------------------
+    // 现有 2 测只覆盖「正常拓扑」和「直接缺依赖」。这里补环、级联拒绝、
+    // 多实例 provider、already_loaded 四条。
+    // 故障形状：排序错 → 依赖还没起就被 handle()，用户见「插件调用失败」；
+    // 环没被拒 → Kahn 队列排空后这些插件既不加载也不报错，凭空消失。
+
+    #[test]
+    fn dependency_cycle_rejects_every_participant() {
+        let descs = descs_of(&[("a", &["b"]), ("b", &["a"])]);
+        let (order, rejected) = resolve_dependency_order(&descs, &Default::default());
+        // 环里谁都排不出来：必须一个都不加载 + 两个都被明确拒绝。
+        assert_eq!(order, Vec::<String>::new());
+        assert_eq!(rejected.len(), 2);
+        assert_eq!(rejected.get("a").map(String::as_str), Some("dependency cycle"));
+        assert_eq!(rejected.get("b").map(String::as_str), Some("dependency cycle"));
+    }
+
+    #[test]
+    fn dependency_self_reference_is_not_a_cycle() {
+        // 自依赖：`if p == *id { continue }`（L1151）保证不会自己挡自己。
+        // 去掉这个 guard 后 indegree 永远 >0，于是正常插件被误判成环而拒绝加载。
+        let descs = descs_of(&[("a", &["a"])]);
+        let (order, rejected) = resolve_dependency_order(&descs, &Default::default());
+        assert_eq!(order, vec!["a".to_string()]);
+        assert!(rejected.is_empty());
+    }
+
+    #[test]
+    fn dependency_unavailable_cascades_to_dependents() {
+        // a 缺依赖；b 依赖 a。b 的拒绝理由必须是「a 不可用」而不是「a 缺失」，
+        // 且级联要收敛（`while changed` 不死循环）。
+        let descs = descs_of(&[("a", &["missing"]), ("b", &["a"]), ("c", &["b"])]);
+        let (order, rejected) = resolve_dependency_order(&descs, &Default::default());
+        assert_eq!(order, Vec::<String>::new());
+        assert_eq!(rejected.len(), 3);
+        assert_eq!(
+            rejected.get("a").map(String::as_str),
+            Some("missing dependency missing")
+        );
+        assert_eq!(
+            rejected.get("b").map(String::as_str),
+            Some("dependency a is unavailable")
+        );
+        assert_eq!(
+            rejected.get("c").map(String::as_str),
+            Some("dependency b is unavailable")
+        );
+    }
+
+    #[test]
+    fn dependency_multi_instance_provider_sorts_before_dependent() {
+        // 依赖写成 base id，本批只提供 `base@cdn`：既不能误判缺失，也必须排在
+        // 依赖者前面（provider 边要按 `{dep}@` 前缀匹配，L1147）。
+        let descs = descs_of(&[("dep.base@cdn", &[]), ("consumer", &["dep.base"])]);
+        let (order, rejected) = resolve_dependency_order(&descs, &Default::default());
+        assert!(rejected.is_empty());
+        assert_eq!(
+            order,
+            vec!["dep.base@cdn".to_string(), "consumer".to_string()]
+        );
+    }
+
+    #[test]
+    fn dependency_satisfied_by_already_loaded_instance() {
+        // 分两轮加载：provider 在上一轮已经起来了，本轮只有 consumer。
+        // already_loaded 分支（L1123-1124）没被现有任何测试碰过。
+        let descs = descs_of(&[("consumer", &["dep.base"])]);
+        let (order, rejected) = resolve_dependency_order(&descs, &loaded_ids(&["dep.base@cdn"]));
+        assert!(rejected.is_empty());
+        assert_eq!(order, vec!["consumer".to_string()]);
+    }
+
+    #[test]
+    fn dependency_order_rejects_nothing_for_empty_batch() {
+        // 空批次必须安静返回，不能因为 `descs.is_empty()` 的早退被删掉而
+        // 在后面的 indegree 处理里 panic。
+        let (order, rejected) = resolve_dependency_order(&HashMap::new(), &Default::default());
+        assert_eq!(order, Vec::<String>::new());
+        assert!(rejected.is_empty());
+    }
+
+    // --- json_i64 / json_stringish / resolve_message_fields ------------------
+    // 这些是插件经 gRPC 传回的字段的容错层。故障形状很具体：触发日志里
+    // 消息 ID 空白 / 恒为 0、点日志跳不到原消息。
+
+    #[test]
+    fn json_i64_missing_and_uncoercible_keys_are_zero() {
+        let data = json!({"n": 7, "big": 18446744073709551615u64, "s": "12", "b": true});
+        assert_eq!(json_i64(&data, "n"), 7);
+        // u64 超出 i64：`as u64 as i64` 会绕成 -1。这是既有语义，钉住它，
+        // 免得哪天「顺手修成 0」导致 id 对齐关系变化。
+        assert_eq!(json_i64(&data, "big"), -1);
+        assert_eq!(json_i64(&data, "s"), 12);
+        assert_eq!(json_i64(&data, "b"), 0);
+        assert_eq!(json_i64(&data, "absent"), 0);
+        let nullish = json!({"k": null});
+        assert_eq!(json_i64(&nullish, "k"), 0);
+    }
+
+    #[test]
+    fn json_stringish_stringifies_every_scalar_shape() {
+        let data = json!({
+            "s": "42",
+            "i": 7,
+            "u": 18446744073709551615u64,
+            "f": 12.9
+        });
+        assert_eq!(json_stringish(&data, "s"), Some("42".to_string()));
+        assert_eq!(json_stringish(&data, "i"), Some("7".to_string()));
+        // 超出 i64 的数字必须走 as_u64 分支拿到完整值，而不是被 as_i64 吞成 None。
+        assert_eq!(
+            json_stringish(&data, "u"),
+            Some("18446744073709551615".to_string())
+        );
+        // f64 截断成整数串（不是 "12.9"）：seq 语义是整数序号，带小数点会让
+        // 下游按字符串比较时匹配不上。
+        assert_eq!(json_stringish(&data, "f"), Some("12".to_string()));
+    }
+
+    #[test]
+    fn json_stringish_rejects_non_scalar_values() {
+        let data = json!({"b": true, "o": {"k": 1}, "a": [1], "n": null});
+        // 必须返回 None 而不是把 `{"k":1}` 之类序列化出去：否则 message_seq
+        // 会变成一段 JSON 文本，日志里出现看不懂的长串。
+        assert_eq!(json_stringish(&data, "b"), None);
+        assert_eq!(json_stringish(&data, "o"), None);
+        assert_eq!(json_stringish(&data, "a"), None);
+        assert_eq!(json_stringish(&data, "n"), None);
+        assert_eq!(json_stringish(&data, "absent"), None);
+    }
+
+    #[test]
+    fn resolve_message_fields_zero_message_id_falls_back_to_seq() {
+        // 现有 3 测全用非 0 的 message_id，从没走过 `direct != 0` 的 else。
+        // OneBot 在某些事件里就是回 message_id: 0，此时 seq 才是可用坐标。
+        let data = json!({"message_id": 0, "seq": 5});
+        assert_eq!(
+            resolve_message_fields(&data),
+            (5i64, "5".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_message_fields_uses_message_seq_before_seq() {
+        // 两个键都在时 message_seq 优先（Go getString 对齐）。若优先级反过来，
+        // 日志里 seq 与 message_seq 不一致的机器人就会串号。
+        let data = json!({"message_id": 3, "message_seq": "900", "seq": "1"});
+        assert_eq!(resolve_message_fields(&data), (3i64, "900".to_string()));
+    }
+
+    #[test]
+    fn resolve_message_fields_empty_payload_is_zeroed() {
+        // 兜底必须是 (0, "")，不能 panic / 不能是 (0, "0")。
+        assert_eq!(
+            resolve_message_fields(&json!({})),
+            (0i64, String::new())
+        );
+    }
+
+    // --- read_readiness ------------------------------------------------------
+    // 插件子进程的握手入口。上面说的 9 个子进程测试只能造「立刻退出」和
+    // 「挂住不给输出」两种进程；「首行是别的文本」「首行 JSON 缺字段」这两类
+    // 现实里最常见的插件 bug 只能在这里钉。
+
+    #[tokio::test]
+    async fn readiness_empty_stdout_reports_closed_stream() {
+        let err = read_readiness(&b""[..])
+            .await
+            .expect_err("plugin closing stdout must fail");
+        // 逐字锁死这句：它是用户在「插件一闪就没」时唯一能看到的线索。
+        assert_eq!(err.to_string(), "plugin closed stdout before readiness");
+    }
+
+    #[tokio::test]
+    async fn readiness_consumes_only_first_stdout_line() {
+        let expected = Readiness::new("127.0.0.1:45123", "a".repeat(64));
+        let line = expected.to_json_line().unwrap();
+        // readiness 之后继续往 stdout 写日志是常见情况（依赖库直接 println）。
+        // 读多一行就会把日志当 JSON 解析，插件永远起不来。
+        let stream = format!("{line}\n[info] still logging to stdout\n");
+        let got = read_readiness(stream.as_bytes())
+            .await
+            .expect("first line is a valid readiness");
+        assert_eq!(got, expected);
+        assert_eq!(got.addr, "127.0.0.1:45123");
+        assert_eq!(got.protocol_version, PROTOCOL_VERSION);
+    }
+
+    #[tokio::test]
+    async fn readiness_rejects_partial_json_first_line() {
+        // 首行是合法 JSON 但缺 token：必须报错（由 `?` 转成 anyhow），
+        // 不能给你一个 token="" 的客户端然后卡在第一次 gRPC 调用上。
+        let stream = "{\"protocol_version\":\"nyanyabot.plugin.v1\",\"addr\":\"127.0.0.1:9\"}\n";
+        let err = read_readiness(stream.as_bytes())
+            .await
+            .expect_err("readiness missing token must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("missing field") && msg.contains("token"),
+            "unexpected err: {msg}"
+        );
+    }
+
+    // --- list_plugin_executables --------------------------------------------
+    // 完全无人看守（见文件头注释）。故障形状：plugins/ 目录里多一个杂文件，
+    // 用户要么看见插件凭空消失，要么宿主去 spawn 一个根本不是插件的文件。
+
+    #[cfg(unix)]
+    fn make_file(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn names_of(paths: &[PathBuf]) -> Vec<String> {
+        paths
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_executables_requires_prefix_and_exec_bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        make_file(&root.join("nyanyabot-plugin-echo"), 0o755);
+        make_file(&root.join("nyanyabot-plugin-notexec"), 0o644);
+        make_file(&root.join("helper"), 0o755);
+        make_file(&root.join("nyanyabot-plugins-stray"), 0o755);
+        let mut found = list_plugin_executables(root).unwrap();
+        found.sort();
+        // 精确集合：只留「有 `nyanyabot-plugin-` 前缀 + 有执行位」的文件。
+        // 两点都各有一个近似名负例（helper 无前缀 / nyanyabot-plugins-stray 少连字符），
+        // 少一个 `-` 就放行会让名字相近的二进制被当插件 spawn。
+        // notexec 被跳过意味着 chmod 丢了的插件会**静默消失**（不报错、不记日志），
+        // 这是已记录的可观测性缺陷，见报告；此断言锁的是当前真实行为。
+        assert_eq!(names_of(&found), vec!["nyanyabot-plugin-echo".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_executables_prefix_match_is_not_anchored_at_the_end() {
+        // 表征测试（characterization）：前缀过滤只看 `starts_with`，所以
+        // `nyanyabot-plugin-echo.bak` 这种备份副本会被当插件返回，宿主随后
+        // 会去 spawn 它。当前行为如此，报告里作为缺陷提出；若将来收紧成
+        // 完整名/后缀匹配，这条会红 —— 那正是我们想要的提醒。
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        make_file(&root.join("nyanyabot-plugin-echo"), 0o755);
+        make_file(&root.join("nyanyabot-plugin-echo.bak"), 0o755);
+        make_file(&root.join("nyanyabot-plugin-notes.txt"), 0o755);
+        make_file(&root.join("nyanyabot-plugin-"), 0o755);
+        let mut found = list_plugin_executables(root).unwrap();
+        found.sort();
+        // 注意 `nyanyabot-plugin-notes.txt` 也在结果里：它是一段纯文本，只是带了
+        // 执行位（从 tar 包里解出来的文档很常见）。宿主拿到它以后会真的去 spawn，
+        // 用户看到的是「spawn ...: Exec format error」。当前行为如此。
+        assert_eq!(
+            names_of(&found),
+            vec![
+                "nyanyabot-plugin-".to_string(),
+                "nyanyabot-plugin-echo".to_string(),
+                "nyanyabot-plugin-echo.bak".to_string(),
+                "nyanyabot-plugin-notes.txt".to_string()
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_executables_skips_directories_with_the_same_name() {
+        // 目录本身带 x 位（0o755），所以只有 `is_file()` 能挡住它。
+        // 若这个 guard 被删，宿主会尝试 spawn 一个目录 → 用户看到
+        // 「spawn ...: Permission denied」这种完全看不出根因的报错。
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("nyanyabot-plugin-echo")).unwrap();
+        make_file(&root.join("nyanyabot-plugin-real"), 0o755);
+        let mut found = list_plugin_executables(root).unwrap();
+        found.sort();
+        assert_eq!(names_of(&found), vec!["nyanyabot-plugin-real".to_string()]);
+    }
+
+    #[test]
+    fn plugin_executables_missing_dir_reports_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("plugins");
+        let err = list_plugin_executables(&missing).expect_err("missing dir must error");
+        let msg = format!("{err:#}");
+        // 报错必须带上是哪个目录，否则用户在多个 plugins_dir 里找不到原因。
+        assert!(
+            msg.contains(&format!("read_dir {}", missing.display())),
+            "unexpected err: {msg}"
+        );
+    }
+}
