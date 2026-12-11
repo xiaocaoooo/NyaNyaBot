@@ -1,8 +1,11 @@
 # 生产环境 E2E 测试体系（tests/e2e_full/）
 
-> 状态：**28 场景全绿**（串行约 74s，多次实测落在 73.75–81.07s 区间；45 功能点覆盖 + 协议矩阵 + 压力边界 +
-> 去重统计 + 命令表情 + 宿主内建动作 + `native:` 逃生门）。本文是完整交接文档：
+> 状态：**34 场景全绿**（口径：`cargo test -p nyanyabot --test e2e_full -- --list` 实测得 34，
+> 分属 19 个 `scenario_*` 模块；45 功能点覆盖 + 协议矩阵 + 压力边界 + 去重统计 + 命令表情 +
+> 宿主内建动作 + `native:` 逃生门）。本文是完整交接文档：
 > 场景矩阵、生产知识、测试体系自身抓出的缺陷全记录。
+> 注：本文不沿用早期「28 场景 / 串行约 74s」的计时——该数字对应的是旧场景数，
+> 本轮未重新测量总耗时，需要时用 `time cargo test -p nyanyabot --test e2e_full` 现测。
 > 新增场景/排查失败时**必读**。
 >
 > 场景数**不要手改本行以下的标题数字**去追平脚本：`scripts/ci-test.sh` 用
@@ -28,7 +31,7 @@
        └─ 断言面：ImRecord 留档所有 action 调用（文本/群号可过滤）
 ```
 
-## 二、场景矩阵（28 个，crates/nyanyabot/tests/e2e_full/）
+## 二、场景矩阵（`--list` 实测 34 条测试／19 个 `scenario_*` 模块，crates/nyanyabot/tests/e2e_full/）
 
 | 场景 | 文件 | 验证什么 |
 |---|---|---|
@@ -93,6 +96,20 @@ stats 递增 | scenario_edge.rs | full_stat 两次 recv_count 严格递增
 - **cron**（每分钟）/ **exports**（double 倍乘，供 call_dependency 断言）/
   **configure 热更回发**（fullreconf|… 到探针群 90001）
 
+## 三之三、FakeIM 的三种协议形态
+
+FakeIM 支持三种协议形态（实现见 `fake_im.rs` 底部）：
+
+| 形态 | 启动 | API 面 | 事件面 |
+|---|---|---|---|
+| OneBot（默认） | `rev_ws_pump` / `serve_forward_ws` | WS 同通道 | WS 同通道 |
+| Milky | `serve_milky` | HTTP `POST /<method>`（同端口） | WS `/event`（同端口） |
+| Satori | `serve_satori` | HTTP `POST /{*path}`（通配） | WS `/v1/events`（含 IDENTIFY/READY/PING/PONG 握手） |
+
+事件构造器：Milky 用 `milky_ev::group_message` / `private_message`
+（`event_type: message_receive` + `message_scene: group/friend`）；
+Satori 用 `satori_ev::group_message` / `unknown_type`（`type: message-created` / 任意未知字符串）。
+
 ## 四、测试抓出的生产知识（写进了代码注释，此处索引）
 
 1. **`plugin_controls.<pid>.enabled: true` 是命令分发的前提**——`plugins`
@@ -146,6 +163,16 @@ stats 递增 | scenario_edge.rs | full_stat 两次 recv_count 严格递增
     `resolve(0)`，**落到哪个适配器取决于当时谁先 identified**——实测它会经
     `message.create` 落到 Satori（内容 `fullreconf|{}`），所以按 action 名断言
     原生调用时必须再按 params 子串甄别，否则会挑到这条无关记录（M 组首跑就是这么红的）。
+
+15. **Satori 的 action 翻译用 `content` 字段**（不是 OneBot 的 `message`）——写断言时
+    必须区分两套字段名（G 组抓出）。
+16. **`message_prefix` 的 `^/` 匹配的是 content 拼接后的整个字符串**：命令必须落在
+    **首段**。H1 长消息场景抓出：100 段数组里只有末段带命令时**永远不触发**。
+17. **axum WS 的 `send`/`recv` 是原生方法**，不需要 `futures_util` 的 `SinkExt`/`StreamExt`
+    （G 组 clippy 抓出）。这条与「`axum-extra`/`futures`/`tower-http` 三个依赖因未使用被删除」
+    （主干 PR #27）相互印证：删的是**顶层 `futures` 族**，保留 `futures-util`。
+18. **`eventually()` 的 `.last()` 单条陷阱**：若事件回调返回 `Option`，`.last()` 在只有
+    一条时可能返回旧数据 —— 需等计数到 N 再取第 N 条（J2 stats 场景抓出）。
 
 ## 五、测试体系抓出的宿主/Connect 缺陷（已修复）
 
