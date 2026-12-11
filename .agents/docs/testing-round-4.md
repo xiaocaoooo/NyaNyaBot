@@ -315,3 +315,15 @@ $ git diff --numstat -- crates/nyanyabot/src/app.rs crates/nyanyabot/src/onebot/
 分不清「sender 已 drop」与「只是还没人回」，已改为
 `matches!(.., Err(oneshot::error::TryRecvError::Closed))`。
 教训：**负向断言必须精确到后件**，`is_err()` / `is_none()` 经常比作者以为的弱。
+
+---
+
+## 结论降级标注（补记于 `24867f6`，非原作者所写）
+
+本轮 Connect 侧「零生产码改动」由 `scripts/verify-snapshot-untouched.py` 背书，该工具当时
+具备漏报能力（测试块在前且含不配平 `{` 时吞掉其后全部生产码，两侧生产区同为空串仍报
+`RC=0`），已于 `24867f6` 修复。
+
+不必撤回的依据与降级说明同 `testing-round-5-summary.md` 末尾标注：Connect 的测试块均在
+文件末尾，漏报通道在这批输入上不可达；但当时那份 pristine 快照已不可复现，故该前提
+无法由工具背书。详见 `tooling-fix-verify-snapshot-untouched.md` §8。
