@@ -289,3 +289,247 @@ mod descriptor_snapshot_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! 覆盖「不依赖宿主连接」的那一半：配置解析与默认值、监听器分派、
+    //! 回声文本的三级回退链、以及 descriptor 声明的正则与插件自带的那份正则是否同源。
+    //!
+    //! 结构性限制（详见 `.agents/docs/testing-round-7-plugins-builtin.md`）：
+    //! `HostClient` 只有 `connect()` 一个构造入口（gRPC 通道），而这四个插件 crate 都
+    //! 不依赖 `tonic`，因此无法在单测里伪造一个可记录的宿主。所有
+    //! `if let Some(mut host) = self.host...` 的「有宿主」侧都不可达，
+    //! 能观察到的只有 `HandleResult.handled` 与插件自身的私有状态。
+    use super::*;
+
+    fn plugin_with_prefix(prefix: &str) -> EchoPlugin {
+        EchoPlugin {
+            host: Arc::new(RwLock::new(None)),
+            config: SyncRwLock::new(EchoConfig {
+                prefix: prefix.to_string(),
+            }),
+        }
+    }
+
+    fn matched(full: &str, groups: &[&str]) -> CommandMatch {
+        CommandMatch {
+            full: full.to_string(),
+            groups: groups.iter().map(|g| g.to_string()).collect(),
+        }
+    }
+
+    /// 宿主侧真正用来匹配 `/echo` 的那条正则，取自 descriptor，而不是插件内部另写的那份。
+    fn advertised_pattern() -> regex::Regex {
+        let descriptor = plugin_descriptor();
+        let pattern = descriptor
+            .commands
+            .iter()
+            .find(|c| c.id == "cmd.echo")
+            .expect("descriptor 必须声明 cmd.echo")
+            .pattern
+            .clone();
+        regex::Regex::new(&pattern).expect("cmd.echo 的 pattern 必须是合法正则")
+    }
+
+    #[test]
+    fn the_echo_prefix_defaults_to_empty_so_a_fresh_plugin_replies_bare() {
+        // Go 版 Echo 的前缀是空串（见 default_prefix 的注释）。前缀一旦不再是空串，
+        // 所有没配过 config 的环境里的回声都会突然多出前缀。
+        assert_eq!(EchoConfig::default().prefix, String::new());
+        let parsed: EchoConfig = serde_json::from_value(json!({})).expect("空对象必须可解析");
+        assert_eq!(parsed.prefix, String::new());
+    }
+
+    #[test]
+    fn the_advertised_config_default_is_what_the_parser_actually_produces() {
+        // WebUI 用 descriptor 的 config.default 预填表单，插件运行时用 default_prefix()。
+        // 两者一旦分叉，「不碰表单直接保存」的效果就和表单上显示的不一样，而且无人报错。
+        let descriptor = plugin_descriptor();
+        let declared = descriptor
+            .config
+            .as_ref()
+            .and_then(|c| c.default.clone())
+            .expect("echo 必须声明 config.default");
+        let from_declared: EchoConfig =
+            serde_json::from_value(declared).expect("声明的默认值必须能被插件自己的解析器接受");
+        assert_eq!(from_declared.prefix, EchoConfig::default().prefix);
+    }
+
+    #[tokio::test]
+    async fn unknown_config_keys_are_accepted_and_leave_the_prefix_alone() {
+        // schema 写的是 additionalProperties: true；若解析器改成拒绝未知键，
+        // 宿主多传一个字段就会让整个插件退回默认前缀。
+        let plugin = plugin_with_prefix("");
+        let outcome = plugin
+            .configure(json!({"prefix": "bot>", "unrelated": [1, 2]}))
+            .await;
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(plugin.config.read().prefix, "bot>");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_config_wipes_the_prefix_and_configure_still_reports_success() {
+        // 现状锁定：坏 config 经 unwrap_or_default() 变成「回到默认值」，而不是报错。
+        // 故障症状：热更新时手滑把前缀写成数字，宿主收到 Configure 成功，
+        // WebUI 显示保存成功，但线上前缀已被清空 —— 日志里没有任何一行说明发生过什么。
+        let plugin = plugin_with_prefix("");
+        plugin
+            .configure(json!({"prefix": "bot> "}))
+            .await
+            .expect("合法配置");
+        assert_eq!(plugin.config.read().prefix, "bot> ");
+
+        let outcome = plugin.configure(json!({"prefix": 42})).await;
+        assert_eq!(outcome, Ok(()), "解析失败被吞掉，宿主只看到 Ok");
+        assert_eq!(plugin.config.read().prefix, String::new());
+    }
+
+    #[tokio::test]
+    async fn every_exported_method_is_refused_because_nothing_is_exported() {
+        // 断的是整个错误值（code + message），不是 is_err()：
+        // 宿主按 code 决定这是「插件没这个方法」还是「插件坏了」，文案也进日志。
+        let plugin = plugin_with_prefix("");
+        for method in ["echo.send", "HandleEcho", "", "configdump.snapshot"] {
+            let err = plugin
+                .invoke(method, json!({}), "external.configdump")
+                .await
+                .expect_err("echo 不导出任何方法，必须返回错误");
+            assert_eq!(
+                err,
+                StructuredError::not_found("method is not exported"),
+                "方法 {method:?} 的错误值变了"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unrouted_listener_id_claims_nothing() {
+        // HandleResult 只有 handled 一个字段，ignored() 与 default() 是同一个值，
+        // 所以这里断的是可观察的字段本身，不去假装能区分两个构造器。
+        let plugin = plugin_with_prefix("");
+        let outcome = plugin
+            .handle("cmd.echo.cfgg", json!({"content": "echo hi"}), None, "t-1")
+            .await
+            .expect("未注册的监听器不应报错");
+        assert!(
+            !outcome.handled,
+            "未注册的 listener_id 不能把消息占下来，否则别的插件再也没机会应答"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_echo_argument_makes_the_command_effective_even_without_a_host() {
+        let plugin = plugin_with_prefix("");
+        let outcome = plugin
+            .handle(
+                "cmd.echo",
+                json!({"content": "echo hi"}),
+                Some(matched("/echo hi", &["hi"])),
+                "t-1",
+            )
+            .await
+            .expect("handle 不应报错");
+        assert!(outcome.handled);
+    }
+
+    #[tokio::test]
+    async fn an_empty_capture_group_falls_back_to_the_whole_match() {
+        // groups[0] 为空串时改用 full，而 full 含命令名本身 —— 于是用户看到的回声
+        // 是 "/echo hi" 整句，不是 "hi"。这条锁住回退确实发生（无宿主时只能观察 handled）。
+        let plugin = plugin_with_prefix("");
+        let by_empty_group = plugin
+            .handle(
+                "cmd.echo",
+                json!({}),
+                Some(matched("/echo hi", &[""])),
+                "t-1",
+            )
+            .await
+            .expect("不应报错");
+        assert!(
+            by_empty_group.handled,
+            "空捕获组必须回退到 full；若回退被删掉，这里会变成未处理"
+        );
+
+        // 对照：groups 与 full 全空且没有 content 可回退时，必须让开。
+        let nothing_at_all = plugin
+            .handle("cmd.echo", json!({}), Some(matched("", &[])), "t-1")
+            .await
+            .expect("不应报错");
+        assert!(!nothing_at_all.handled);
+    }
+
+    #[tokio::test]
+    async fn the_fallback_regex_and_the_advertised_pattern_never_diverge() {
+        // 本文件里有两条同形正则：descriptor 的 pattern（宿主用它判定命令命中），
+        // 和 handle_echo 里硬编码的那条（插件用它重新取参数）。
+        // 只改一条就会错位：宿主认为命令命中并交给插件，插件却取不出文本，
+        // 用户看到的是「发 /echo xxx 完全没反应」，而日志显示插件被调用过。
+        // 这条测试用同一批语料同时喂两边，把「两份实现同源」钉成不变量。
+        let pattern = advertised_pattern();
+        let plugin = plugin_with_prefix("");
+        for content in [
+            "echo hi",
+            "/echo hi",
+            "echo  a b",
+            "/echo hi\n",
+            "hello",
+            "/echo",
+            "/echo ",
+            "echohi x",
+            "/echo_cfg pretty",
+        ] {
+            let advertised = pattern
+                .captures(content)
+                .and_then(|caps| caps.get(1))
+                .is_some_and(|g| !g.as_str().is_empty());
+            let outcome = plugin
+                .handle("cmd.echo", json!({"content": content}), None, "t-1")
+                .await
+                .expect("不应报错");
+            assert_eq!(
+                outcome.handled, advertised,
+                "对 {content:?} 两份正则的判定不一致：descriptor 认为该有参数={advertised}，\
+                 插件自己的回退链得出的却是 handled={}",
+                outcome.handled
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_two_listeners_disagree_about_a_missing_host() {
+        // 同一种「宿主还没 attach」的状态下：
+        //   cmd.echo     -> handled = true （文本已算出，发送失败被 let _ = 吞掉）
+        //   cmd.echo.cfg -> handled = false（直接 return ignored()）
+        // 后果不同：前者消息被占掉、没人再接，用户什么都收不到；后者还会让别人应答。
+        // 两条路径的取舍没有注释说明，这条测试把现状钉住，任何一侧被改动都会变红。
+        let plugin = plugin_with_prefix("");
+        let echo = plugin
+            .handle(
+                "cmd.echo",
+                json!({"content": "echo hi"}),
+                Some(matched("/echo hi", &["hi"])),
+                "t-1",
+            )
+            .await
+            .expect("不应报错");
+        let cfg = plugin
+            .handle(
+                "cmd.echo.cfg",
+                json!({"content": "/echo_cfg"}),
+                Some(matched("/echo_cfg", &[])),
+                "t-1",
+            )
+            .await
+            .expect("不应报错");
+        assert!(echo.handled, "cmd.echo 在无宿主时仍上报 handled（现状）");
+        assert!(!cfg.handled, "cmd.echo.cfg 在无宿主时上报未处理（现状）");
+    }
+
+    #[tokio::test]
+    async fn status_and_shutdown_give_the_bare_no_op_answers() {
+        let plugin = plugin_with_prefix("");
+        assert_eq!(plugin.status().await.expect("status 不应报错"), "OK");
+        assert_eq!(plugin.shutdown().await, Ok(()));
+    }
+}

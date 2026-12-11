@@ -7,10 +7,17 @@
 
 ## 一、总体覆盖
 
-| 侧 | 单元测试 | 集成测试 |
-|---|---|---|
-`nyanyabot-connect` | 104 | 3（`tests/dual_process_e2e.rs`）|
-`nyanyabot`（宿主） | 274 | 6 个集成测试文件 |
+| 侧 | 单元测试 | 集成测试 | 黑盒 E2E |
+|---|---|---|---|
+`nyanyabot-connect` | 以实测为准（曾写 104）| 3（`tests/dual_process_e2e.rs`）| — |
+`nyanyabot`（宿主） | 以实测为准（曾写 245）| 13+ 个集成测试二进制（`tests/*.rs`，ci-test.sh 第 3 层全含；曾写「282」）| `tests/e2e_full/` 场景（3.5 层，见 `e2e-production.md`；曾写「25」）|
+
+> **本表刻意不写测试总数。** 本表的作用是「文档 ↔ 测试的映射是否齐全」，
+> 而计数会随每轮补测增长——这里曾同时写着 104 / 245 / 282 / 25，**四个数字全部过期**。
+> 取当前真实数量：
+> `cargo test -p nyanyabot --lib`、`cargo test -p nyanyabot-connect --lib`、
+> `grep -c '^async fn scenario_' crates/nyanyabot/tests/e2e_full/main.rs`，
+> 或直接看 `./scripts/ci-test.sh` 的 `[ci-test]` 汇总行。
 
 ---
 
@@ -50,7 +57,7 @@ I-002 `Transport` 由 `Arc<Mutex>` 独占、方向内保序 | `crypto::tests::ha
 I-004 `decode_frame` 用 `Option` 表达「未收全」 | 同 §二前三行 |
 I-005 `bot_ids()` 用 `try_read` 不阻塞 | **无直接单测**（见 §五）|
 I-006 握手失败不泄露 key_id 是否存在 | `link::tests::unknown_key_id_is_rejected_without_leaking` |
-I-007 WebUI 只读且脱敏 | `webui::tests::escape_handles_dangerous_chars`、`webui::tests::invalid_addr_is_rejected`（脱敏靠代码常量表，无断言式测试）|
+I-007 WebUI 只读且脱敏 | ⚠️ 「脱敏」部分**不成立**（详见 §十一 更正行：`GET /api/config` 会回吐明文 `webui.password`）。已断言的部分只有 `webui::tests::escape_handles_dangerous_chars`、`webui::tests::invalid_addr_is_rejected`，两者均为地址/转义校验，不覆盖密钥脱敏 |
 I-008 多形态出站优先 HTTP API | `onebot_multi::tests::http_only_is_not_empty`、`onebot_multi::tests::call_without_any_form_fails` |
 
 ## 四、`connect-config-guide.md`（配置与配对）
@@ -135,6 +142,22 @@ Connect 只做管道：事件原样包装成 `Message::Event` | `bridge::tests::
 
 > 注：`lookup_group_name` / `all_bots` 的聚合语义目前**没有独立单测**（见 §十一）。
 
+## 十之二、`e2e-production.md`（黑盒 E2E 场景，数量以该文档与实测为准）
+
+> 本矩阵的场景 → 测试名映射即 `e2e-production.md` §二的「场景矩阵」全部行
+> （本节旧版曾写死「25 行」，实际会随补测增长，故不再写数）。
+> 每行的场景名就是 `#[tokio::test]` 测试函数名（`scenario_*`）。
+> CI 跑法与预热/串行/Connect 缺失降级策略见 `ci-testing.md` §一 3.5 层。
+
+| 契约（e2e-production.md 章节） | 对应测试 |
+|---|---|
+45 功能点 100% 覆盖 + FakeIM 三形态 | `e2e-production.md` §二 25 行矩阵逐一映射（`--test-threads=1` 串行全跑）|
+失败路径必须 stop（§六.1） | `scenario_edge.rs` 4 场景已补 body 抽取 + 无条件 teardown（本轮 review 修复）|
+1404 拦截绝不达模拟器 | `scenario_messages` 的 `probe_call` 不支持 action 路径 |
+PG 落库优雅跳过 | `scenario_persist` 读 `NYANYABOT_TEST_DATABASE_URI` 不可达时跳过 |
+去重语义 | `scenario_dedup`（同 real_seq 两次只处理一次）|
+stats 递增 | `scenario_stats_increment`（两次 full_stat recv_count 严格递增）|
+
 ## 十一、无法或不适合单测的部分（及原因）
 
 | 条目 | 原因 |
@@ -142,7 +165,7 @@ Connect 只做管道：事件原样包装成 `Message::Event` | `bridge::tests::
 `environment.md` 全文 | 描述工具链与环境约束（`zsh -l`、磁盘），属运行环境契约，无法以单测表达 |
 心跳超时断链（`server.rs`） | 需真实 30 秒级定时器与链路中断，单测会拖慢且不稳定；已由 `pong_updates_last_pong_and_ping_gets_reply` 覆盖「时间戳刷新 + Ping 回 Pong」这一半，超时判定留待 e2e |
 `bot_ids()` 的 `try_read` 不阻塞 | 需要构造锁竞争时序，测试价值低于成本；行为靠代码审查保证 |
-WebUI 字段脱敏 | 依赖人工检查输出中不含密钥；`escape_handles_dangerous_chars` 只覆盖转义 |
+WebUI 字段脱敏 | **本行原断言不成立，已更正**：原写「依赖人工检查输出中不含密钥」，实测为伪——登录后 `GET /api/config` 就是 `Json(store.get())`，而 `WebUIConfig.password` 无任何 serde 跳过，全仓 `web/*.rs` 无 mask/redact 实现，故该端点**确实回吐明文 WebUI 密码**。`escape_handles_dangerous_chars` 只覆盖地址转义，与密钥脱敏无关。已上报待决策（仅锁定 / serde 脱敏 / 新增脱敏端点）；`web/mod.rs` 内有**行为锁定测试**记录现状，将来无论选哪种修法都会让它变红以逼本表更新 |
 4 种 OneBot 传输的真实协议端交互 | 需真实 NapCat/LLBot，已由 `onebot_transports_e2e.rs` 的 mock 与 `connect_realnet_e2e.rs` / `connect_ws_e2e.rs` 的真实 socket 覆盖主要路径 |
 真实宿主二进制双进程 e2e | 宿主需完整配置 + 数据库，成本过高；现为「Connect 真子进程 + 同协议 mock 宿主」 |
 `lookup_group_name` / `all_bots` 聚合 | 现有 e2e 间接覆盖，缺显式断言（记为待补） |

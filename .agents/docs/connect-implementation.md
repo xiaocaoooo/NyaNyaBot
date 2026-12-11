@@ -67,7 +67,11 @@ HTTP Webhook | **Connect** | 协议端推送，恒定时间 token 校验 |
 `reverse_ws_round_trip` | mock 协议端连入 → 推事件 → Connect 调用 → echo 回包 |
 `webhook_receives_event_and_checks_token` | 错 token → 401 且事件不落地；正确 → 204 且送达 |
 
-### 宿主侧（`NyaNyaBot-wt`，274 个测试）
+### 宿主侧（`NyaNyaBot-wt`）
+
+> 下表是**逐条对照说明**，不含测试总数：总数会随补测增长（此处曾写「274 个测试」，
+> 早已过期）。要当前真实数字，跑 `cargo test -p nyanyabot --lib` 看 `test result` 行，
+> 或看 `./scripts/ci-test.sh` 的 `[ci-test]` 汇总输出——**以实测为准，别往文档里写死计数**。
 
 | 测试文件 | 验证 |
 |---|---|

@@ -53,4 +53,10 @@ url = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-tokio = { workspace = true }
+# features 会与 workspace 继承的 feature **取并集**（不是覆盖），所以这里只需补增量。
+# test-util 提供 `#[tokio::test(start_paused = true)]` 与 `tokio::time::advance()`：
+# 虚拟时间推进，用于确定性测超时/心跳老化/重连退避，**替代固定 sleep 赌时序**。
+# 注意 workspace 根的 `features = ["full"]` **并不包含** test-util（已用
+# `cargo tree -e features` 验证：加入前 test-util 出现 0 次），必须显式补。
+# 只影响 dev 构建（`cargo build` 不带它），不改变生产产物。
+tokio = { workspace = true, features = ["test-util"] }

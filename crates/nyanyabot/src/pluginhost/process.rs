@@ -1423,3 +1423,986 @@ mod tests {
         assert_eq!(sleep_timeout_for(&cfg, "p"), 0);
     }
 }
+
+// ===========================================================================
+// 第八轮铺量（pluginhost/process.rs）
+// ===========================================================================
+//
+// 本节只钉 `mod process` 里**私有的纯函数**。为什么必须放在这里而不是 tests/：
+// `pluginhost/mod.rs:3` 是 `mod process;`（私有模块），下列函数一律无 `pub`，
+// 集成测试在语言层面就调不到 —— `tests/` 下 7 个引用 `PluginHost` 的文件
+// 只能走 `pub use process::PluginHost` 这条重导出，碰不到这些 helper。
+//
+// 已核对的覆盖归属（基数见 .agents/docs/testing-round-8-pluginhost-process.md）：
+//   * 上面 `mod tests` 的 13 测只覆盖 instance_ids_for / is_onebot_only_plugin /
+//     resolve_message_fields / resolve_dependency_order / sleep_timeout_for，
+//     且 sleep_timeout_for 只测了 `enable_sleep=false` **一条**分支。
+//   * `tests/plugin_grpc_subprocess.rs` 的 9 个重量级子进程测试只能造两种异常
+//     进程：「立刻退出」和「永不输出 readiness」，所以 read_readiness 的
+//     「首行不是 JSON」「首行 JSON 缺字段」两条分支无法从那里到达。
+//   * `list_plugin_executables` 的唯一生产调用方是 `load_dir`，而 `load_dir`
+//     在 crates/nyanyabot/tests/ 全部 41 个 .rs 里出现 0 次（真实启动只在
+//     `main.rs:21` 调它）。所以这个函数此前**完全无人看守**。
+//
+// 每条断言锁的是「用户会看见什么故障」，不是「调用过某个函数」。
+#[cfg(test)]
+mod tests_gaps {
+    use super::*;
+    use nyanyabot_proto::Descriptor;
+    use std::collections::HashSet;
+
+    /// 只改休眠相关的两个控制位，其余走默认。
+    fn ctrl(
+        enable_sleep: Option<bool>,
+        sleep_timeout: Option<i32>,
+    ) -> crate::config::PluginControl {
+        crate::config::PluginControl {
+            enable_sleep,
+            sleep_timeout,
+            ..Default::default()
+        }
+    }
+
+    fn loaded_ids(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn desc(plugin_id: &str, deps: &[&str]) -> Descriptor {
+        Descriptor {
+            plugin_id: plugin_id.to_string(),
+            dependencies: deps.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn descs_of(items: &[(&str, &[&str])]) -> HashMap<String, Descriptor> {
+        let mut map = HashMap::new();
+        for (id, deps) in items {
+            map.insert((*id).to_string(), desc(id, deps));
+        }
+        map
+    }
+
+    // --- sleep_timeout_for ---------------------------------------------------
+    // 故障形状：插件该睡不睡 → 六个插件常驻内存/CPU；插件不该睡却睡了 →
+    // 用户发的第一条消息要多等一次「唤醒 + gRPC 握手」，表现为偶发慢回复。
+
+    #[test]
+    fn sleep_timeout_per_plugin_override_beats_global() {
+        let mut cfg = AppConfig {
+            global_sleep_timeout: 30,
+            ..Default::default()
+        };
+        cfg.plugin_controls.insert("p".into(), ctrl(None, Some(5)));
+        // 锁住「按插件配置优先于全局」。反向回归（先判 global）会让用户的单插件
+        // 配置静默失效：他写了 sleep_timeout=5 却仍然是 30 秒后睡。
+        assert_eq!(sleep_timeout_for(&cfg, "p"), 5);
+    }
+
+    #[test]
+    fn sleep_timeout_global_used_for_plugin_without_control() {
+        let mut cfg = AppConfig {
+            global_sleep_timeout: 30,
+            ..Default::default()
+        };
+        // 只对 q 做了配置，p 完全没配 → p 必须吃全局值。
+        cfg.plugin_controls.insert("q".into(), ctrl(None, Some(5)));
+        assert_eq!(sleep_timeout_for(&cfg, "p"), 30);
+    }
+
+    #[test]
+    fn sleep_timeout_defaults_to_60_when_global_is_zero() {
+        let cfg = AppConfig::default();
+        // `global_sleep_timeout` 的 Default 是 0（config/mod.rs:155），所以这条
+        // 走的是函数末尾的兜底常量 60。它是唯一防止「0 = 永不休眠 / 立刻休眠」
+        // 语义歧义把插件全灭的护栏：改动这个 60 会让所有未配置的用户行为漂移。
+        assert_eq!(cfg.global_sleep_timeout, 0);
+        assert_eq!(sleep_timeout_for(&cfg, "any.plugin"), 60);
+    }
+
+    #[test]
+    fn sleep_timeout_per_plugin_zero_falls_back_to_global() {
+        let mut cfg = AppConfig {
+            global_sleep_timeout: 30,
+            ..Default::default()
+        };
+        // 配置注释（config/mod.rs:567）写明「None or 0 = use global」，实现里的
+        // `v > 0` 就是这个语义。锁死它：若哪天改成 `v >= 0`，用户填 0 想表达的
+        // 「立刻睡」会被接受，插件在第一条消息到达前就睡掉了。
+        cfg.plugin_controls.insert("p".into(), ctrl(None, Some(0)));
+        assert_eq!(sleep_timeout_for(&cfg, "p"), 30);
+    }
+
+    #[test]
+    fn sleep_timeout_per_plugin_negative_falls_back_to_default() {
+        let mut cfg = AppConfig {
+            global_sleep_timeout: 0,
+            ..Default::default()
+        };
+        cfg.plugin_controls.insert("p".into(), ctrl(None, Some(-1)));
+        // 负数是脏配置。必须落回兜底 60，而不是 `v as i64` 原样透传 ——
+        // 透传会让 timeout 立刻到期，插件被反复唤醒/杀死，日志刷屏。
+        assert_eq!(sleep_timeout_for(&cfg, "p"), 60);
+    }
+
+    #[test]
+    fn sleep_timeout_enable_sleep_true_still_resolves_value() {
+        let mut cfg = AppConfig {
+            global_sleep_timeout: 0,
+            ..Default::default()
+        };
+        cfg.plugin_controls
+            .insert("p".into(), ctrl(Some(true), None));
+        // 显式 enable_sleep=Some(true) 必须等价于「没配」，不能因为
+        // `.unwrap_or(true)` 写成 `.unwrap_or(false)` 之类而退化成 0。
+        assert_eq!(sleep_timeout_for(&cfg, "p"), 60);
+    }
+
+    // --- deps_ready ----------------------------------------------------------
+    // 故障形状：依赖判定错 → load_dir/load_exec 里 `if !deps_ready(..)` 直接拒绝
+    // 注册（process.rs:351/435），用户在插件列表里看见它「加载失败：依赖未就绪」，
+    // 但配置看起来完全正确。
+
+    #[test]
+    fn deps_ready_accepts_multi_instance_provider() {
+        // 依赖按 base id 声明，实际加载的是 `base@cdn` 实例 —— 注释里点名的场景。
+        assert!(deps_ready(
+            &[("external.screenshot").to_string()],
+            &loaded_ids(&["external.screenshot@cdn"])
+        ));
+        // 同 base 也在多实例之后仍要成立
+        assert!(deps_ready(
+            &["external.screenshot".to_string()],
+            &loaded_ids(&["other", "external.screenshot@x"])
+        ));
+    }
+
+    #[test]
+    fn deps_ready_does_not_match_bare_prefix_without_at() {
+        // 边界：`external.screenshot` 的 provider 不能是 `external.screenshotter`。
+        // 若把 `format!("{d}@")` 的 @ 去掉，这个近似名就会被当成已就绪，
+        // 于是真正缺依赖的插件被放行，运行期 invoke 才报「插件不存在」。
+        assert!(!deps_ready(
+            &["external.screenshot".to_string()],
+            &loaded_ids(&["external.screenshotter"])
+        ));
+        assert!(!deps_ready(
+            &["external.screenshot".to_string()],
+            &loaded_ids(&["external"])
+        ));
+    }
+
+    #[test]
+    fn deps_ready_requires_every_declared_dep() {
+        let deps = vec!["a".to_string(), "b".to_string()];
+        // 只满足一半必须判 false。`all()` 写成 `any()` 的话，缺依赖的插件
+        // 会在启动阶段被接受，用户看到的是它偶尔能跑、偶尔报错。
+        assert!(!deps_ready(&deps, &loaded_ids(&["a"])));
+        assert!(deps_ready(&deps, &loaded_ids(&["a", "b"])));
+    }
+
+    // --- resolve_dependency_order -------------------------------------------
+    // 现有 2 测只覆盖「正常拓扑」和「直接缺依赖」。这里补环、级联拒绝、
+    // 多实例 provider、already_loaded 四条。
+    // 故障形状：排序错 → 依赖还没起就被 handle()，用户见「插件调用失败」；
+    // 环没被拒 → Kahn 队列排空后这些插件既不加载也不报错，凭空消失。
+
+    #[test]
+    fn dependency_cycle_rejects_every_participant() {
+        let descs = descs_of(&[("a", &["b"]), ("b", &["a"])]);
+        let (order, rejected) = resolve_dependency_order(&descs, &Default::default());
+        // 环里谁都排不出来：必须一个都不加载 + 两个都被明确拒绝。
+        assert_eq!(order, Vec::<String>::new());
+        assert_eq!(rejected.len(), 2);
+        assert_eq!(
+            rejected.get("a").map(String::as_str),
+            Some("dependency cycle")
+        );
+        assert_eq!(
+            rejected.get("b").map(String::as_str),
+            Some("dependency cycle")
+        );
+    }
+
+    #[test]
+    fn dependency_self_reference_is_not_a_cycle() {
+        // 自依赖：`if p == *id { continue }`（L1151）保证不会自己挡自己。
+        // 去掉这个 guard 后 indegree 永远 >0，于是正常插件被误判成环而拒绝加载。
+        let descs = descs_of(&[("a", &["a"])]);
+        let (order, rejected) = resolve_dependency_order(&descs, &Default::default());
+        assert_eq!(order, vec!["a".to_string()]);
+        assert!(rejected.is_empty());
+    }
+
+    #[test]
+    fn dependency_unavailable_cascades_to_dependents() {
+        // a 缺依赖；b 依赖 a。b 的拒绝理由必须是「a 不可用」而不是「a 缺失」，
+        // 且级联要收敛（`while changed` 不死循环）。
+        let descs = descs_of(&[("a", &["missing"]), ("b", &["a"]), ("c", &["b"])]);
+        let (order, rejected) = resolve_dependency_order(&descs, &Default::default());
+        assert_eq!(order, Vec::<String>::new());
+        assert_eq!(rejected.len(), 3);
+        assert_eq!(
+            rejected.get("a").map(String::as_str),
+            Some("missing dependency missing")
+        );
+        assert_eq!(
+            rejected.get("b").map(String::as_str),
+            Some("dependency a is unavailable")
+        );
+        assert_eq!(
+            rejected.get("c").map(String::as_str),
+            Some("dependency b is unavailable")
+        );
+    }
+
+    #[test]
+    fn dependency_multi_instance_provider_sorts_before_dependent() {
+        // 依赖写成 base id，本批只提供 `base@cdn`：既不能误判缺失，也必须排在
+        // 依赖者前面（provider 边要按 `{dep}@` 前缀匹配，L1147）。
+        let descs = descs_of(&[("dep.base@cdn", &[]), ("consumer", &["dep.base"])]);
+        let (order, rejected) = resolve_dependency_order(&descs, &Default::default());
+        assert!(rejected.is_empty());
+        assert_eq!(
+            order,
+            vec!["dep.base@cdn".to_string(), "consumer".to_string()]
+        );
+    }
+
+    #[test]
+    fn dependency_satisfied_by_already_loaded_instance() {
+        // 分两轮加载：provider 在上一轮已经起来了，本轮只有 consumer。
+        // already_loaded 分支（L1123-1124）没被现有任何测试碰过。
+        let descs = descs_of(&[("consumer", &["dep.base"])]);
+        let (order, rejected) = resolve_dependency_order(&descs, &loaded_ids(&["dep.base@cdn"]));
+        assert!(rejected.is_empty());
+        assert_eq!(order, vec!["consumer".to_string()]);
+    }
+
+    #[test]
+    fn dependency_order_rejects_nothing_for_empty_batch() {
+        // 空批次必须安静返回，不能因为 `descs.is_empty()` 的早退被删掉而
+        // 在后面的 indegree 处理里 panic。
+        let (order, rejected) = resolve_dependency_order(&HashMap::new(), &Default::default());
+        assert_eq!(order, Vec::<String>::new());
+        assert!(rejected.is_empty());
+    }
+
+    // --- json_i64 / json_stringish / resolve_message_fields ------------------
+    // 这些是插件经 gRPC 传回的字段的容错层。故障形状很具体：触发日志里
+    // 消息 ID 空白 / 恒为 0、点日志跳不到原消息。
+
+    #[test]
+    fn json_i64_missing_and_uncoercible_keys_are_zero() {
+        let data = json!({"n": 7, "big": 18446744073709551615u64, "s": "12", "b": true});
+        assert_eq!(json_i64(&data, "n"), 7);
+        // u64 超出 i64：`as u64 as i64` 会绕成 -1。这是既有语义，钉住它，
+        // 免得哪天「顺手修成 0」导致 id 对齐关系变化。
+        assert_eq!(json_i64(&data, "big"), -1);
+        assert_eq!(json_i64(&data, "s"), 12);
+        assert_eq!(json_i64(&data, "b"), 0);
+        assert_eq!(json_i64(&data, "absent"), 0);
+        let nullish = json!({"k": null});
+        assert_eq!(json_i64(&nullish, "k"), 0);
+    }
+
+    #[test]
+    fn json_stringish_stringifies_every_scalar_shape() {
+        let data = json!({
+            "s": "42",
+            "i": 7,
+            "u": 18446744073709551615u64,
+            "f": 12.9
+        });
+        assert_eq!(json_stringish(&data, "s"), Some("42".to_string()));
+        assert_eq!(json_stringish(&data, "i"), Some("7".to_string()));
+        // 超出 i64 的数字必须走 as_u64 分支拿到完整值，而不是被 as_i64 吞成 None。
+        assert_eq!(
+            json_stringish(&data, "u"),
+            Some("18446744073709551615".to_string())
+        );
+        // f64 截断成整数串（不是 "12.9"）：seq 语义是整数序号，带小数点会让
+        // 下游按字符串比较时匹配不上。
+        assert_eq!(json_stringish(&data, "f"), Some("12".to_string()));
+    }
+
+    #[test]
+    fn json_stringish_rejects_non_scalar_values() {
+        let data = json!({"b": true, "o": {"k": 1}, "a": [1], "n": null});
+        // 必须返回 None 而不是把 `{"k":1}` 之类序列化出去：否则 message_seq
+        // 会变成一段 JSON 文本，日志里出现看不懂的长串。
+        assert_eq!(json_stringish(&data, "b"), None);
+        assert_eq!(json_stringish(&data, "o"), None);
+        assert_eq!(json_stringish(&data, "a"), None);
+        assert_eq!(json_stringish(&data, "n"), None);
+        assert_eq!(json_stringish(&data, "absent"), None);
+    }
+
+    #[test]
+    fn resolve_message_fields_zero_message_id_falls_back_to_seq() {
+        // 现有 3 测全用非 0 的 message_id，从没走过 `direct != 0` 的 else。
+        // OneBot 在某些事件里就是回 message_id: 0，此时 seq 才是可用坐标。
+        let data = json!({"message_id": 0, "seq": 5});
+        assert_eq!(resolve_message_fields(&data), (5i64, "5".to_string()));
+    }
+
+    #[test]
+    fn resolve_message_fields_uses_message_seq_before_seq() {
+        // 两个键都在时 message_seq 优先（Go getString 对齐）。若优先级反过来，
+        // 日志里 seq 与 message_seq 不一致的机器人就会串号。
+        let data = json!({"message_id": 3, "message_seq": "900", "seq": "1"});
+        assert_eq!(resolve_message_fields(&data), (3i64, "900".to_string()));
+    }
+
+    #[test]
+    fn resolve_message_fields_empty_payload_is_zeroed() {
+        // 兜底必须是 (0, "")，不能 panic / 不能是 (0, "0")。
+        assert_eq!(resolve_message_fields(&json!({})), (0i64, String::new()));
+    }
+
+    // --- read_readiness ------------------------------------------------------
+    // 插件子进程的握手入口。上面说的 9 个子进程测试只能造「立刻退出」和
+    // 「挂住不给输出」两种进程；「首行是别的文本」「首行 JSON 缺字段」这两类
+    // 现实里最常见的插件 bug 只能在这里钉。
+
+    #[tokio::test]
+    async fn readiness_empty_stdout_reports_closed_stream() {
+        let err = read_readiness(&b""[..])
+            .await
+            .expect_err("plugin closing stdout must fail");
+        // 逐字锁死这句：它是用户在「插件一闪就没」时唯一能看到的线索。
+        assert_eq!(err.to_string(), "plugin closed stdout before readiness");
+    }
+
+    #[tokio::test]
+    async fn readiness_consumes_only_first_stdout_line() {
+        let expected = Readiness::new("127.0.0.1:45123", "a".repeat(64));
+        let line = expected.to_json_line().unwrap();
+        // readiness 之后继续往 stdout 写日志是常见情况（依赖库直接 println）。
+        // 读多一行就会把日志当 JSON 解析，插件永远起不来。
+        let stream = format!("{line}\n[info] still logging to stdout\n");
+        let got = read_readiness(stream.as_bytes())
+            .await
+            .expect("first line is a valid readiness");
+        assert_eq!(got, expected);
+        assert_eq!(got.addr, "127.0.0.1:45123");
+        assert_eq!(got.protocol_version, PROTOCOL_VERSION);
+    }
+
+    #[tokio::test]
+    async fn readiness_rejects_partial_json_first_line() {
+        // 首行是合法 JSON 但缺 token：必须报错（由 `?` 转成 anyhow），
+        // 不能给你一个 token="" 的客户端然后卡在第一次 gRPC 调用上。
+        let stream = "{\"protocol_version\":\"nyanyabot.plugin.v1\",\"addr\":\"127.0.0.1:9\"}\n";
+        let err = read_readiness(stream.as_bytes())
+            .await
+            .expect_err("readiness missing token must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("missing field") && msg.contains("token"),
+            "unexpected err: {msg}"
+        );
+    }
+
+    // --- list_plugin_executables --------------------------------------------
+    // 完全无人看守（见文件头注释）。故障形状：plugins/ 目录里多一个杂文件，
+    // 用户要么看见插件凭空消失，要么宿主去 spawn 一个根本不是插件的文件。
+
+    #[cfg(unix)]
+    fn make_file(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn names_of(paths: &[PathBuf]) -> Vec<String> {
+        paths
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_executables_requires_prefix_and_exec_bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        make_file(&root.join("nyanyabot-plugin-echo"), 0o755);
+        make_file(&root.join("nyanyabot-plugin-notexec"), 0o644);
+        make_file(&root.join("helper"), 0o755);
+        make_file(&root.join("nyanyabot-plugins-stray"), 0o755);
+        let mut found = list_plugin_executables(root).unwrap();
+        found.sort();
+        // 精确集合：只留「有 `nyanyabot-plugin-` 前缀 + 有执行位」的文件。
+        // 两点都各有一个近似名负例（helper 无前缀 / nyanyabot-plugins-stray 少连字符），
+        // 少一个 `-` 就放行会让名字相近的二进制被当插件 spawn。
+        // notexec 被跳过意味着 chmod 丢了的插件会**静默消失**（不报错、不记日志），
+        // 这是已记录的可观测性缺陷，见报告；此断言锁的是当前真实行为。
+        assert_eq!(names_of(&found), vec!["nyanyabot-plugin-echo".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_executables_prefix_match_is_not_anchored_at_the_end() {
+        // 表征测试（characterization）：前缀过滤只看 `starts_with`，所以
+        // `nyanyabot-plugin-echo.bak` 这种备份副本会被当插件返回，宿主随后
+        // 会去 spawn 它。当前行为如此，报告里作为缺陷提出；若将来收紧成
+        // 完整名/后缀匹配，这条会红 —— 那正是我们想要的提醒。
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        make_file(&root.join("nyanyabot-plugin-echo"), 0o755);
+        make_file(&root.join("nyanyabot-plugin-echo.bak"), 0o755);
+        make_file(&root.join("nyanyabot-plugin-notes.txt"), 0o755);
+        make_file(&root.join("nyanyabot-plugin-"), 0o755);
+        let mut found = list_plugin_executables(root).unwrap();
+        found.sort();
+        // 注意 `nyanyabot-plugin-notes.txt` 也在结果里：它是一段纯文本，只是带了
+        // 执行位（从 tar 包里解出来的文档很常见）。宿主拿到它以后会真的去 spawn，
+        // 用户看到的是「spawn ...: Exec format error」。当前行为如此。
+        assert_eq!(
+            names_of(&found),
+            vec![
+                "nyanyabot-plugin-".to_string(),
+                "nyanyabot-plugin-echo".to_string(),
+                "nyanyabot-plugin-echo.bak".to_string(),
+                "nyanyabot-plugin-notes.txt".to_string()
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_executables_skips_directories_with_the_same_name() {
+        // 目录本身带 x 位（0o755），所以只有 `is_file()` 能挡住它。
+        // 若这个 guard 被删，宿主会尝试 spawn 一个目录 → 用户看到
+        // 「spawn ...: Permission denied」这种完全看不出根因的报错。
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("nyanyabot-plugin-echo")).unwrap();
+        make_file(&root.join("nyanyabot-plugin-real"), 0o755);
+        let mut found = list_plugin_executables(root).unwrap();
+        found.sort();
+        assert_eq!(names_of(&found), vec!["nyanyabot-plugin-real".to_string()]);
+    }
+
+    #[test]
+    fn plugin_executables_missing_dir_reports_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("plugins");
+        let err = list_plugin_executables(&missing).expect_err("missing dir must error");
+        let msg = format!("{err:#}");
+        // 报错必须带上是哪个目录，否则用户在多个 plugins_dir 里找不到原因。
+        assert!(
+            msg.contains(&format!("read_dir {}", missing.display())),
+            "unexpected err: {msg}"
+        );
+    }
+}
+
+// ===========================================================================
+// 第九轮铺量：`begin_trace`（L184-203）/ `end_trace`（L205-248）的配对语义。
+//
+// 为什么这块必须有人钉：`traces` 全仓只有 4 处用法 —— L62 声明、L124 初始化、
+// L192 insert、L207 remove。**没有 TTL、没有容量上限、没有清扫任务、没有任何
+// 其它读者**。生产侧 6 个调用点（dispatch/mod.rs:125/158/263/323、
+// cron/mod.rs:142/180）此前在 `crates/nyanyabot/tests/`（41 个 `.rs`）里零引用。
+//
+// 可观察面（决定了下面为什么只断言 `traces`，不去断言「日志有没有落库」）：
+// `end_trace` 落库靠 `tokio::spawn(rec.record_async(..))`（L228-246），而
+// `Recorder` 只有在 `start_async()` 连上 Postgres 后才建 `tx`
+// （triggerlog/mod.rs:164-166）；没有库时 `if let Some(tx)` 不成立（:229），
+// 记录就地丢弃，而计数器 `Recorder::total` 是私有字段、跨模块读不到。
+// ⇒「记录有没有写」在单元层面不可观察（见报告的结构缺陷一节）；能确定性观察的
+// 只有 `traces` 这张表的增删，以及 `tokio::spawn` 这一句的存在性。
+// ===========================================================================
+#[cfg(test)]
+mod tests_trace {
+    use super::*;
+    use crate::onebot::ob11::ApiResponse;
+    use crate::pluginhost::host_service::CallOneBotFn;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use tempfile::TempDir;
+
+    struct Fixture {
+        host: Arc<PluginHost>,
+        /// 必须持有：`Store` 的 config.json 写在这个目录里。
+        _dir: TempDir,
+    }
+
+    /// 形状照抄 `cron/mod.rs:274` 的既有 fixture，不自创。
+    /// `PluginHost::new` 绑的是 `127.0.0.1:0`（L97-98）临时端口，
+    /// 不存在端口争用；trace 断言全程不建任何 gRPC 连接，也不需要等就绪。
+    async fn fixture() -> Fixture {
+        let dir = TempDir::new().expect("tempdir");
+        let store = Store::new(dir.path()).expect("store");
+        let pm = Manager::new();
+        let stats = Stats::new();
+        let call_onebot: CallOneBotFn = Arc::new(|_action, _params, _self_id, _trace| {
+            Box::pin(async move { Ok(ApiResponse::default()) })
+        });
+        let host = PluginHost::new(pm, store, stats, call_onebot)
+            .await
+            .expect("plugin host");
+        Fixture { host, _dir: dir }
+    }
+
+    /// 现存 trace_id，排序后返回，保证失败信息可读、断言与 map 迭代序无关。
+    fn live(host: &PluginHost) -> Vec<String> {
+        let mut v: Vec<String> = host.traces.read().unwrap().keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    /// 读 traces 的中毒状态。`RwLock::read()` 的 Err 只有中毒一种成因
+    /// （不存在"忙"这种状态），所以它是「已中毒」的精确判据。
+    /// 返回 `true` = 已中毒。
+    fn traces_poisoned(host: &PluginHost) -> bool {
+        host.traces.read().is_err()
+    }
+
+    // --- begin_trace -------------------------------------------------------
+    // 故障形状：这里写错的字段会原样变成 plugin_trigger_logs 的列
+    // （L230-233 直接把 record.* 填进 TriggerRecord），用户在 WebUI 触发日志里
+    // 看到「A 插件的失败记在 B 插件头上」。
+
+    #[tokio::test(start_paused = true)]
+    async fn begin_trace_stages_every_field_and_a_plausible_start_stamp() {
+        let f = fixture().await;
+        let before = chrono::Utc::now();
+        f.host.begin_trace(
+            "t1",
+            "plugin.a",
+            "listener.7",
+            "command",
+            json!({"user_id": 42}),
+        );
+        let after = chrono::Utc::now();
+
+        let staged = f
+            .host
+            .traces
+            .read()
+            .unwrap()
+            .get("t1")
+            .cloned()
+            .expect("begin_trace must stage the record");
+        assert_eq!(staged.trace_id, "t1");
+        assert_eq!(staged.plugin_id, "plugin.a");
+        assert_eq!(staged.listener_id, "listener.7");
+        assert_eq!(staged.trace_type, "command");
+        assert_eq!(staged.data, json!({"user_id": 42}));
+        // `start` 决定 duration_ms（L210）与 triggered_at（L227）。它若退化成
+        // Unix epoch，日志页会出现「耗时五十六年」的行；若改成取 end 时刻，
+        // 耗时恒为 0。chrono 不受 tokio 虚拟时钟控制（已实测），所以只能取
+        // 区间断言 —— 这是量具的边界，不是偷懒。
+        assert!(
+            staged.start >= before && staged.start <= after,
+            "start={} outside [{before}, {after}]",
+            staged.start
+        );
+        assert_eq!(live(&f.host), vec!["t1".to_string()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn begin_trace_with_a_reused_id_silently_replaces_the_staged_trace() {
+        // 表征测试（characterization）：L192 是 `insert`，同 id 二次 begin = 覆盖。
+        // 第一条 trace 从此不可能被 end（它的 key 已经代表了第二条），日志里
+        // 也不会有它任何一行；更糟的是它的 plugin_id 被第二条顶替 ——
+        // 如果调用方复用了 trace_id，A 插件的失败会记成 B 插件的失败。
+        // uuid v4（见下一条）让这个概率≈0，所以这是"锁语义"而非"报事故"。
+        let f = fixture().await;
+        f.host
+            .begin_trace("dup", "plugin.first", "l1", "command", json!({"n": 1}));
+        f.host
+            .begin_trace("dup", "plugin.second", "l2", "cron", json!({"n": 2}));
+
+        assert_eq!(live(&f.host), vec!["dup".to_string()]);
+        let staged = f
+            .host
+            .traces
+            .read()
+            .unwrap()
+            .get("dup")
+            .cloned()
+            .expect("staged");
+        assert_eq!(staged.plugin_id, "plugin.second");
+        assert_eq!(staged.listener_id, "l2");
+        assert_eq!(staged.trace_type, "cron");
+        assert_eq!(staged.data, json!({"n": 2}));
+
+        f.host.end_trace("dup", true, "");
+        // 一次 end 只能配平一条：覆盖掉的那条没有任何回收路径。
+        assert!(f.host.traces.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn trace_ids_never_repeat_within_a_batch() {
+        // `end_trace` 的唯一 key 就是 trace_id，两条并发触发撞同一个 id 会走上面
+        // 那条覆盖路径（前一条永久丢失）。这条锁住 id 生成器不重复、不固定，
+        // 而不是只锁「两次不相等」。
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let f = rt.block_on(fixture());
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..500 {
+            assert!(
+                seen.insert(f.host.generate_trace_id()),
+                "generate_trace_id returned a duplicate"
+            );
+        }
+        assert_eq!(seen.len(), 500);
+        drop(f);
+        drop(rt);
+    }
+
+    // --- end_trace：回收路径 ------------------------------------------------
+    // 故障形状：这条链是 `remove(trace_id)`（L207，写在 if let 的**条件位**上，
+    // 所以先摘条目再判 recorder）&& `let Some(rec)`（L208）。
+    // 摘多了 = 日志丢行；摘少了 = traces 永久滞留。
+
+    #[tokio::test(start_paused = true)]
+    async fn end_trace_drains_the_entry_even_with_no_recorder_configured() {
+        // 证伪「recorder 为 None 会让 trace 滞留」这个猜测：`remove` 在条件位上，
+        // 先执行，所以条目照样被摘走。代价是整条触发被静默丢弃且无 warn!/error!。
+        // 生产可达性已核：`set_trigger_recorder` 只在 app.rs:196 调一次，紧跟
+        // `PluginHost::new`（:193）之后、Dispatcher 构造（:211）之前，所以 None
+        // 只存在于启动瞬间的窗口内，不是用户可见故障 —— 见报告 §5。
+        let f = fixture().await;
+        assert!(f.host.trigger_recorder.read().unwrap().is_none());
+
+        f.host.begin_trace("t", "p", "l", "event", json!({}));
+        assert_eq!(live(&f.host), vec!["t".to_string()]);
+        f.host.end_trace("t", true, "");
+        assert!(f.host.traces.read().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn second_end_trace_for_the_same_id_is_a_no_op() {
+        // 重复 end 的真实危害是**重复落行**：若哪天把 remove 换成 get，
+        // 同一个 trace_id 会在日志页出现两行（其中一行还是相反的 success 结论）。
+        // remove 返回 None ⇒ 整条 let chain 短路 ⇒ 第二次什么都不做。
+        let f = fixture().await;
+        f.host.begin_trace("t", "p", "l", "event", json!({}));
+        f.host.end_trace("t", true, "");
+        assert!(f.host.traces.read().unwrap().is_empty());
+        f.host.end_trace("t", false, "boom");
+        assert!(f.host.traces.read().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn end_trace_for_an_unknown_id_cannot_disturb_other_traces() {
+        // 未知 id 的正确行为是「整条 no-op」，不是「顺手清空」也不是「摘掉任意一条」。
+        let f = fixture().await;
+        f.host.begin_trace("keep-a", "p", "l", "event", json!({}));
+        f.host.begin_trace("keep-b", "p", "l", "cron", json!({}));
+        f.host.end_trace("never-begun", true, "");
+        assert_eq!(
+            live(&f.host),
+            vec!["keep-a".to_string(), "keep-b".to_string()]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interleaved_traces_are_reclaimed_independently() {
+        // 两条 trace 同时进行、后开始的先结束（并发 dispatch 的常态）。
+        // 若 end 按插入序或「最后一条」回收，这里立刻露馅。
+        let f = fixture().await;
+        f.host
+            .begin_trace("a", "plugin.a", "la", "event", json!({"tag": "a"}));
+        f.host
+            .begin_trace("b", "plugin.b", "lb", "command", json!({"tag": "b"}));
+        assert_eq!(live(&f.host), vec!["a".to_string(), "b".to_string()]);
+
+        f.host.end_trace("b", false, "second one failed");
+        assert_eq!(live(&f.host), vec!["a".to_string()]);
+        let survivor = f
+            .host
+            .traces
+            .read()
+            .unwrap()
+            .get("a")
+            .cloned()
+            .expect("a must survive b's end");
+        assert_eq!(survivor.plugin_id, "plugin.a");
+        assert_eq!(survivor.data, json!({"tag": "a"}));
+        drop(survivor);
+
+        f.host.end_trace("a", true, "");
+        assert!(f.host.traces.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_pairs_never_lose_or_merge_entries() {
+        // 真多线程压这把锁：8 个线程各用互不相交的 id 做 begin→end。
+        // recorder 保持 None，所以 end_trace 不会走到 tokio::spawn（见下面两条），
+        // 纯 std 线程里也能安全调用。
+        // 只要 insert/remove 有一次被交错吃掉，末尾就不会是空表。
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let f = rt.block_on(fixture());
+        let mut expected = 0_usize;
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let host = Arc::clone(&f.host);
+                scope.spawn(move || {
+                    for i in 0..40 {
+                        let id = format!("t{t}-{i}");
+                        host.begin_trace(&id, "p", "l", "event", json!({"i": i}));
+                        host.end_trace(&id, true, "");
+                    }
+                });
+                expected += 40;
+            }
+        });
+        assert_eq!(expected, 320);
+        assert!(
+            f.host.traces.read().unwrap().is_empty(),
+            "unpaired traces: {:?}",
+            live(&f.host)
+        );
+        drop(f);
+        drop(rt);
+    }
+
+    // --- 跳过 end_trace 的两条真实出口：panic / 取消 -------------------------
+    // 这两条不是"理论可能"：begin 与 end 都住在 tokio 任务里
+    // （dispatch/mod.rs:51、cron/mod.rs:99/121），任务被 panic 打穿或被 abort 时，
+    // end_trace 就是不会执行；而 traces 没有任何兜底可把它收走。
+
+    #[tokio::test(start_paused = true)]
+    async fn a_trace_begun_before_a_task_panic_is_never_reclaimed() {
+        let f = fixture().await;
+        f.host
+            .begin_trace("panic-me", "plugin.a", "l", "command", json!({}));
+
+        let host = Arc::clone(&f.host);
+        let handle = tokio::spawn(async move {
+            // 模拟 begin(L263) 与 end(L323) 之间的宿主代码炸掉。
+            let addr = host.host_addr();
+            panic!("plugin handler exploded while dispatching to {addr}");
+        });
+        let err = handle
+            .await
+            .expect_err("a panicking task must surface a JoinError");
+        // 顺带钉住"panic 在任务边界被吞掉"：is_panic() ⇒ 宿主进程继续活着，
+        // 于是没有任何后续动作会把这条 trace 补 end。
+        assert!(err.is_panic(), "expected a panic, got {err}");
+        assert_eq!(live(&f.host), vec!["panic-me".to_string()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_trace_begun_before_a_task_abort_is_never_reclaimed() {
+        // 比 panic 更日常的向量：`Scheduler::stop()`（cron/mod.rs:186-189）对每个
+        // cron 任务句柄做 `handle.abort()`，而 begin(cron/mod.rs:142) 与
+        // end(cron/mod.rs:180) 之间正好夹着一个 `live.handle(..).await`。
+        // 取消点落在中间 ⇒ 这条 trace 永久滞留。
+        let f = fixture().await;
+        let (begun_tx, begun_rx) = tokio::sync::oneshot::channel::<()>();
+        let host = Arc::clone(&f.host);
+        let handle = tokio::spawn(async move {
+            host.begin_trace(
+                "in-flight",
+                "plugin.cron",
+                "c1",
+                "cron",
+                json!({"schedule": "* * * * *"}),
+            );
+            let _ = begun_tx.send(());
+            // 悬在 begin 与 end 之间的那个 await 点上，等价于 handler 永不返回。
+            std::future::pending::<()>().await;
+        });
+        // 用 oneshot 而不是 yield_now/sleep 确认 begin **确实执行过**；
+        // 否则 abort 可能早于 begin，测试会"因为错误的原因"通过。
+        begun_rx.await.expect("task must report begin_trace done");
+        handle.abort();
+        let err = handle
+            .await
+            .expect_err("an aborted task must surface a JoinError");
+        assert!(err.is_cancelled(), "expected cancellation, got {err}");
+        assert_eq!(live(&f.host), vec!["in-flight".to_string()]);
+    }
+
+    // --- spawn 的存在性：用「runtime 外调用」当确定性探针 ---------------------
+
+    #[test]
+    fn end_trace_holds_the_traces_lock_across_the_spawn_and_poisons_it_when_that_panics() {
+        // `end_trace` 是同步签名，但落库走 `tokio::spawn`（L228）⇒ 隐含 runtime 依赖。
+        // 在 runtime 外调它，那次 panic 是一个确定性探针。我原本假设
+        // 「edition 2024 的 if-let 临时量在进块前就释放」，**实测把我推翻了**：
+        // let-chain 的 scrutinee 临时量活到整条语句结束，所以那把
+        // `traces.write()` 守卫在 L228 panic 时**仍然持有** ⇒ RwLock 中毒。
+        //
+        // 这条测试因此不再是"锁没坏"的证明，而是本文件里最硬的一条缺陷证据（D-2）：
+        // 中毒不可恢复 —— `crates/` 下 93 个 `.rs` 里 `clear_poison` 出现 **0** 次
+        // （唯一的文本命中就是本行注释自己），`into_inner` 非测试代码里 14 处，
+        // 逐条核对全是 gRPC `Request`/`Response` 解包，**没有一处**是
+        // `PoisonError::into_inner`。所以一旦中毒，就只能重启进程。
+        // 下面第 ③ 段就是这个"只能重启"的实证。
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let f = rt.block_on(fixture());
+        f.host.set_trigger_recorder(TriggerRecorder::new(
+            &crate::config::TriggerLogConfig::default(),
+        ));
+        f.host
+            .begin_trace("lost", "plugin.a", "l", "event", json!({}));
+        assert_eq!(live(&f.host), vec!["lost".to_string()]);
+
+        let host = Arc::clone(&f.host);
+        let outcome = catch_unwind(AssertUnwindSafe(move || {
+            host.end_trace("lost", false, "handler exploded");
+        }));
+        assert!(
+            outcome.is_err(),
+            "end_trace with a recorder configured must panic when there is no runtime"
+        );
+        drop(outcome);
+
+        // ① 定位 panic 发生在哪里 —— 用中毒状态，不用 panic 文本。
+        //   （实测：tokio 这次抛的载荷既 downcast 不成 `String` 也成不了 `&str`，
+        //     std 的 `Debug for dyn Any` 只肯回 `Any { .. }`，所以字符串断言在这台
+        //     机器上根本不可用；顺带说，这也意味着宿主想把它转述成一行可读日志做不到。）
+        // 中毒 ⇔ panic 时写锁仍被持有 ⇔ panic 落在 L209-247 那个块里（含 L228 的
+        // spawn），而**不可能**在 L207 之前。这把「recorder 分支确实走到了 spawn」
+        // 钉死，且完全不依赖消息文本。
+        assert!(
+            traces_poisoned(&f.host),
+            "the write guard must still be held at the panic point"
+        );
+        // ② 条目在 spawn **之前**就被摘走：把中毒当数据取出来看，而不是假装能 unwrap。
+        let drained = f
+            .host
+            .traces
+            .read()
+            .expect_err("poisoned, see assertion above")
+            .into_inner();
+        assert!(
+            drained.is_empty(),
+            "remove(L207) must run before the spawn, otherwise the entry would both leak and be unreachable"
+        );
+        drop(drained);
+
+        // ③ 爆炸半径：中毒没有任何恢复手段，于是此后**每一次** begin_trace 都会
+        // `write().unwrap()` 恐慌。而它在生产里住在 dispatch 任务内部
+        // （dispatch/mod.rs:125/263），tokio 在任务边界把 panic 吞掉 ⇒
+        // **插件从此静默不再收到任何事件/命令**，宿主进程照常活着、健康检查照常绿。
+        // 这条断言锁的是"单个 panic 会被放大成永久全线失效"这个形状。
+        let poisoned = rt.block_on(async {
+            let h = Arc::clone(&f.host);
+            let task = tokio::spawn(async move {
+                h.begin_trace("next", "plugin.a", "l", "event", json!({}));
+            });
+            task.await
+                .expect_err("a poisoned traces lock must break every later begin_trace")
+        });
+        assert!(
+            poisoned.is_panic(),
+            "expected the next begin_trace to panic on the poisoned lock, got {poisoned}"
+        );
+        drop(f);
+        drop(rt);
+    }
+
+    #[test]
+    fn end_trace_spawns_even_when_the_recorder_is_disabled() {
+        // 与上一条只差一件事：recorder 显式 enabled=false —— 而这正是
+        // `TriggerLogConfig::default()` 的默认值（config/mod.rs:401）。
+        // 仍然 panic ⇒ 证明 enabled 的判定在 spawn **之后**
+        // （triggerlog/mod.rs:225 在 record_async 内部），也就是说：
+        // 即便用户完全没开触发日志，每一条消息/每一个 cron 仍要白付一次
+        // tokio 任务的创建与调度。可优化，非缺陷（见报告 §6 可选改进）。
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let f = rt.block_on(fixture());
+        let recorder = TriggerRecorder::new(&crate::config::TriggerLogConfig::default());
+        assert!(!recorder.is_enabled(), "default config must be disabled");
+        f.host.set_trigger_recorder(recorder);
+        f.host
+            .begin_trace("lost", "plugin.a", "l", "event", json!({}));
+
+        let host = Arc::clone(&f.host);
+        let outcome = catch_unwind(AssertUnwindSafe(move || {
+            host.end_trace("lost", true, "");
+        }));
+        assert!(
+            outcome.is_err(),
+            "a configured recorder is spawned for, regardless of `enabled`"
+        );
+        drop(outcome);
+        // 中毒 = panic 落在持锁块内（即 L228 的 spawn），而不在它之前 ——
+        // 也就是说 `enabled=false` 的判定**没有**挡住 spawn，它藏在被 spawn 的
+        // future 里面（triggerlog/mod.rs:225）。用中毒而不是文本做判据，理由同上一条。
+        assert!(
+            traces_poisoned(&f.host),
+            "the panic must come from inside the recorder branch, not before it"
+        );
+        drop(f);
+        drop(rt);
+    }
+
+    #[test]
+    fn end_trace_without_a_recorder_needs_no_runtime_at_all() {
+        // 与上一条构成一对：recorder=None 时 `&& let Some(rec)`（L208）短路，
+        // 根本走不到 spawn，所以在 runtime 外调用完全安全。
+        // 两条合起来才把「spawn 只在 recorder 存在时发生」钉死 ——
+        // 单独任一条都挡不住有人把 spawn 提到 L207 之前。
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let f = rt.block_on(fixture());
+        f.host.begin_trace("x", "plugin.a", "l", "event", json!({}));
+        f.host.end_trace("x", true, "");
+        // 对照组：没有 recorder 就没有 spawn，因此既没恐慌也没中毒。
+        // 前两条（有 recorder）中毒、这条不中毒 —— 三者合起来才把
+        // 「spawn 只在 recorder 存在时发生」钉死：单独任一条都挡不住
+        // 有人把 spawn 提到 L207 的判断之前。
+        assert!(
+            !traces_poisoned(&f.host),
+            "a missing recorder must not reach the spawn at all"
+        );
+        assert!(f.host.traces.read().unwrap().is_empty());
+        drop(f);
+        drop(rt);
+    }
+
+    // --- instance_ids_for 的 seen 去重（上一轮点名「恰好没构造重复键」）------
+
+    #[test]
+    fn instance_ids_dedups_a_key_present_in_both_config_maps() {
+        // `seen`（L1062/L1066）存在的唯一理由：`cfg.plugins` 与
+        // `cfg.plugin_controls` 是两个独立 map，同一个实例名可以合法地同时出现在
+        // 两边（用户在两处都写了 `external.echo@cdn`）。去掉 seen 就会返回两条
+        // 一样的 id ⇒ 宿主在 L310 撞上 `started.contains_key(&inst)`，用户看到
+        // 「duplicate plugin_id already loaded: external.echo@cdn」，
+        // 而这纯粹是他自己没做任何错事的结果。
+        let mut cfg = AppConfig::default();
+        cfg.plugins
+            .insert("external.echo@cdn".into(), json!({"x": 1}));
+        cfg.plugin_controls
+            .insert("external.echo@cdn".into(), Default::default());
+        assert_eq!(
+            instance_ids_for("external.echo", &cfg, false),
+            vec!["external.echo@cdn".to_string()]
+        );
+    }
+
+    #[test]
+    fn instance_ids_never_repeats_base_when_base_is_configured_in_both_maps() {
+        // 第二个 `seen.insert(base_id)`（L1074）核起来是**恒真的死条件**：multi_ids
+        // 只收 `key != base_id`（L1064 的 if/else 已经排他）且
+        // `key.starts_with("base@")` 的键，base 自己永远进不了 seen。
+        // 所以这里锁的是它外面的行为（base 恰好出现一次），并作为「将来有人改动
+        // seen 语义」的哨兵 —— 那两个 seen 现在是同一张网的两股，拆掉任一股都会红。
+        let mut cfg = AppConfig::default();
+        cfg.plugins.insert("external.echo".into(), json!({}));
+        cfg.plugins.insert("external.echo@cdn".into(), json!({}));
+        cfg.plugin_controls
+            .insert("external.echo".into(), Default::default());
+        cfg.plugin_controls
+            .insert("external.echo@cdn".into(), Default::default());
+        let mut ids = instance_ids_for("external.echo", &cfg, false);
+        let count = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "duplicate instance id in {ids:?}");
+        assert_eq!(
+            ids,
+            vec!["external.echo".to_string(), "external.echo@cdn".to_string()]
+        );
+    }
+}

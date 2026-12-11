@@ -71,6 +71,15 @@ impl ProtocolsConfig {
         self.milky.is_none() && self.satori.is_none() && self.connect.is_none()
     }
 
+    /// 单个协议配置段是否启用：段存在且没有显式写成 `"enabled": false`。
+    /// （省略 `enabled` 视为启用，显式 false 视为关闭。）
+    fn slot_active(slot: &Option<Value>) -> bool {
+        match slot {
+            None => false,
+            Some(v) => v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        }
+    }
+
     /// 是否配置了任一非 OneBot 协议。
     ///
     /// 判定规则：配置段存在，且没有显式写成 `"enabled": false`。
@@ -81,31 +90,21 @@ impl ProtocolsConfig {
     /// 已经是被翻译过的形状，继续运行只会让下游客户端踩到降级缺失。这类插件需要
     /// 按此判定被跳过加载。
     pub fn has_non_onebot(&self) -> bool {
-        fn active(slot: &Option<Value>) -> bool {
-            match slot {
-                None => false,
-                Some(v) => v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-            }
-        }
-        active(&self.milky) || active(&self.satori) || active(&self.connect)
+        Self::slot_active(&self.milky)
+            || Self::slot_active(&self.satori)
+            || Self::slot_active(&self.connect)
     }
 
     /// 当前启用的非 OneBot 协议名列表，用于日志提示。
     pub fn active_protocol_names(&self) -> Vec<&'static str> {
-        fn active(slot: &Option<Value>) -> bool {
-            match slot {
-                None => false,
-                Some(v) => v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-            }
-        }
         let mut names = Vec::new();
-        if active(&self.milky) {
+        if Self::slot_active(&self.milky) {
             names.push("milky");
         }
-        if active(&self.satori) {
+        if Self::slot_active(&self.satori) {
             names.push("satori");
         }
-        if active(&self.connect) {
+        if Self::slot_active(&self.connect) {
             names.push("connect");
         }
         names

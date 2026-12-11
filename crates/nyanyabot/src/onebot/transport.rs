@@ -455,4 +455,257 @@ mod tests {
         assert!(TransportKind::ForwardWs.can_call());
         assert!(TransportKind::HttpApi.can_call());
     }
+
+    // ==================== ReverseWsTransport ====================
+
+    /// 反向 WS 传输 + 它包着的 Server。Store 只在构造期落盘，
+    /// 因此 TempDir 可以在这里安全释放（测试不会写配置）。
+    fn reverse_ws_transport() -> (ReverseWsTransport, Arc<crate::onebot::reversews::Server>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = crate::onebot::reversews::Server::new(
+            crate::config::Store::new(dir.path()).expect("store"),
+            crate::stats::Stats::new(),
+        );
+        (ReverseWsTransport::new(server.clone()), server)
+    }
+
+    #[tokio::test]
+    async fn reverse_ws_transport_reports_its_kind_and_the_server_bot_list() {
+        let (transport, server) = reverse_ws_transport();
+        assert_eq!(transport.kind(), TransportKind::ReverseWs);
+        assert!(
+            transport.bot_ids().is_empty(),
+            "没有连接时不该声称持有 bot，否则 /api/bots 会列出幽灵账号"
+        );
+        assert_eq!(transport.bot_ids(), server.get_bot_ids());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reverse_ws_call_waits_the_identify_window_for_an_explicit_self_id() {
+        let (transport, _server) = reverse_ws_transport();
+        let started = tokio::time::Instant::now();
+        let err = transport
+            .call(10001, "get_status", json!({}))
+            .await
+            .expect_err("没有连接时必须失败");
+        assert_eq!(err.to_string(), "bot not connected: 10001");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(2_000),
+            "显式 self_id 应获得识别窗口的保护"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reverse_ws_call_with_zero_self_id_skips_the_identify_window() {
+        // 现状（值得注意的不对称）：self_id=0 走 Server::call 的「唯一连接」推断，
+        // 那条路径**没有**识别窗口保护，因此连接刚建立、还没完成 get_login_info 时
+        // 用 self_id=0 出站仍会立刻失败。需要窗口保护的调用方必须显式传 self_id。
+        let (transport, _server) = reverse_ws_transport();
+        let started = tokio::time::Instant::now();
+        let err = transport
+            .call(0, "get_status", json!({}))
+            .await
+            .expect_err("零连接必须失败");
+        assert_eq!(err.to_string(), "no onebot connection");
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::ZERO,
+            "self_id=0 不该等 2s 识别窗口"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_quirks_intercept_locally_before_the_wire() {
+        // 平台差异拦截：PicoOnebot 不支持群管理/戳一戳，必须在本地就以结构化
+        // 失败挡下（省一次无谓往返，且插件拿到的失败语义与协议端一致）。
+        use nyanyabot_connect::platform::ImProvider;
+        let (transport, _server) = reverse_ws_transport();
+        *transport.provider.lock().expect("provider") = Some(ImProvider::PicoOnebot);
+
+        let started = tokio::time::Instant::now();
+        for action in [
+            "set_group_ban",
+            "set_group_kick",
+            "set_group_admin",
+            "set_group_card",
+            "group_poke",
+            "friend_poke",
+        ] {
+            let resp = transport
+                .call(10001, action, json!({}))
+                .await
+                .unwrap_or_else(|err| panic!("{action} 应返回结构化失败而不是 Err: {err}"));
+            assert_eq!(resp.status, "failed", "action={action}");
+            assert_eq!(
+                resp.retcode,
+                crate::protocol::UNSUPPORTED_ACTION_RETCODE,
+                "action={action}"
+            );
+            assert_eq!(
+                resp.msg,
+                format!("action '{action}' is not supported by PicoOnebot")
+            );
+            // data 必须是 null：插件若读到全零对象会误判为「调用成功但结果为空」
+            assert!(resp.data.is_null(), "action={action}");
+        }
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::ZERO,
+            "被本地拦下的动作不该走到 Server（否则会各等 2s 识别窗口）"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supported_providers_are_passed_through_to_the_server() {
+        use nyanyabot_connect::platform::ImProvider;
+        // NapCat 支持群管理 → 不被拦截 → 走到 Server，最终因无连接失败。
+        // 「失败原因是 not connected 而不是 not supported」就是没被误拦的证据。
+        for provider in [
+            ImProvider::NapCat,
+            ImProvider::Unknown("某未收录实现".into()),
+        ] {
+            let (transport, _server) = reverse_ws_transport();
+            let name = provider.name().to_string();
+            *transport.provider.lock().expect("provider") = Some(provider);
+            let err = transport
+                .call(10001, "set_group_ban", json!({}))
+                .await
+                .expect_err("应走到 Server 并因无连接失败");
+            assert_eq!(
+                err.to_string(),
+                "bot not connected: 10001",
+                "provider={name} 不该被本地拦截"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_undetected_provider_does_not_block_anything() {
+        // provider 还没探测到（None）时必须照常放行：
+        // 探测失败不能让所有 action 都变成「不支持」。
+        let (transport, _server) = reverse_ws_transport();
+        assert!(transport.provider.lock().expect("provider").is_none());
+        let err = transport
+            .call(10001, "set_group_ban", json!({}))
+            .await
+            .expect_err("无连接时失败原因应是 not connected");
+        assert_eq!(err.to_string(), "bot not connected: 10001");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_probe_itself_never_breaks_the_call_when_nothing_is_connected() {
+        // ensure_provider_detected 走 Server::call；零连接时它只是失败，
+        // 不能把失败传染给真正的业务调用（业务调用的错误必须是自己的那条）。
+        let (transport, _server) = reverse_ws_transport();
+        let err = transport
+            .call(0, "get_status", json!({}))
+            .await
+            .expect_err("应失败");
+        assert_eq!(err.to_string(), "no onebot connection");
+        assert!(
+            transport.provider.lock().expect("provider").is_none(),
+            "探测失败不该写入一个 Unknown 把后续调用永久钉死"
+        );
+    }
+
+    // ==================== 传输集合的对外视图 ====================
+
+    #[test]
+    fn new_normalises_the_list_into_priority_order() {
+        // 构造期就按 priority 稳定排序，`kinds()` 因此回显的是**优先级顺序**而非声明顺序。
+        // 这正是 pick/bot_transport 与声明顺序无关的根因；WebUI 若直接展示 kinds()，
+        // 看到的也是「谁优先」而不是「用户先写哪个」。
+        let all = OneBotTransports::new(vec![
+            FakeTransport::new(TransportKind::HttpApi, vec![]) as Arc<dyn OneBotTransport>,
+            FakeTransport::new(TransportKind::HttpWebhook, vec![]) as Arc<dyn OneBotTransport>,
+            FakeTransport::new(TransportKind::ForwardWs, vec![]) as Arc<dyn OneBotTransport>,
+        ]);
+        assert_eq!(
+            all.kinds(),
+            vec![
+                TransportKind::ForwardWs,
+                TransportKind::HttpApi,
+                TransportKind::HttpWebhook
+            ],
+            "kinds() 必须按优先级升序"
+        );
+        // 同优先级的条目保持相对顺序（稳定排序）
+        let dupes = OneBotTransports::new(vec![
+            FakeTransport::new(TransportKind::HttpApi, vec![]) as Arc<dyn OneBotTransport>,
+            FakeTransport::new(TransportKind::ReverseWs, vec![]) as Arc<dyn OneBotTransport>,
+            FakeTransport::new(TransportKind::HttpApi, vec![]) as Arc<dyn OneBotTransport>,
+        ]);
+        assert_eq!(
+            dupes.kinds(),
+            vec![
+                TransportKind::ReverseWs,
+                TransportKind::HttpApi,
+                TransportKind::HttpApi
+            ]
+        );
+        assert_eq!(dupes.len(), 3);
+        assert!(OneBotTransports::new(vec![]).kinds().is_empty());
+    }
+
+    #[test]
+    fn as_str_is_the_stable_wire_and_ui_name_of_each_kind() {
+        // 这些字符串出现在 `/api/bots` 的 via 字段与错误文案里，是对外契约
+        for (kind, want) in [
+            (TransportKind::ReverseWs, "reverse_ws"),
+            (TransportKind::ForwardWs, "forward_ws"),
+            (TransportKind::HttpApi, "http_api"),
+            (TransportKind::HttpWebhook, "http_webhook"),
+        ] {
+            assert_eq!(kind.as_str(), want);
+            assert_eq!(
+                kind.can_call(),
+                want != "http_webhook",
+                "{want} 的 can_call 与 as_str 不一致"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_inbound_only_transport_still_advertises_its_bots() {
+        // 现状：webhook 是只入站的，但它的 bot_ids 仍会出现在 all_bot_ids() 里，
+        // 于是 WebUI 会列出这个 bot，而任何出站调用都会得到 inbound-only 错误。
+        // 这条把「可列出 ≠ 可调用」固定下来，避免有人误以为列出来就能发。
+        let webhook = FakeTransport::new(TransportKind::HttpWebhook, vec![10001]);
+        let all = OneBotTransports::new(vec![webhook as Arc<dyn OneBotTransport>]);
+        assert_eq!(all.all_bot_ids(), vec![10001]);
+        assert_eq!(all.bot_transport(10001), Some(TransportKind::HttpWebhook));
+        let err = all
+            .call(10001, "get_status", json!({}))
+            .await
+            .expect_err("只入站传输不能出站");
+        assert!(
+            err.to_string()
+                .contains("transport 'http_webhook' is inbound-only and cannot call"),
+            "错误文案必须点名是哪个传输，实际 {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_single_transport_serves_unknown_bots_but_multiple_do_not() {
+        // 单传输部署：bot_ids 可能因尚未登录握手而为空，此时把请求交给唯一
+        // 传输是合理的；但多传输下同样的推断会发错通道，必须报错。
+        let solo = FakeTransport::new(TransportKind::ForwardWs, vec![]);
+        let one = OneBotTransports::new(vec![solo.clone() as Arc<dyn OneBotTransport>]);
+        let resp = one
+            .call(777, "get_status", json!({}))
+            .await
+            .expect("单传输应兜底");
+        assert_eq!(resp.data["via"], json!("forward_ws"));
+        assert_eq!(solo.calls(), vec![(777, "get_status".to_string())]);
+
+        let pair = OneBotTransports::new(vec![
+            solo.clone() as Arc<dyn OneBotTransport>,
+            FakeTransport::new(TransportKind::HttpApi, vec![]) as Arc<dyn OneBotTransport>,
+        ]);
+        let err = pair
+            .call(777, "get_status", json!({}))
+            .await
+            .expect_err("多传输且无人认领该 bot 时必须报错");
+        assert!(err.to_string().contains("no transport serves"), "{err}");
+    }
 }

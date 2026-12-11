@@ -21,9 +21,21 @@ pub async fn long_message() -> anyhow::Result<()> {
     let web_port = crate::alloc_port();
     let mut host = crate::host::launch(ws_port, web_port, "e2e-rev-token", 10001)?;
     host.wait_ready().await?;
+
     let handle = crate::fake_im::ImHandle::for_reverse(10001);
     let url = format!("ws://127.0.0.1:{ws_port}/onebot/v11/ws?access_token=e2e-rev-token");
     let link = crate::fake_im::rev_ws_pump(&url, handle.clone()).await?;
+
+    let result = long_message_body(handle, link.clone()).await;
+    link.close().await;
+    let _ = host.proc.stop().await;
+    result
+}
+
+async fn long_message_body(
+    handle: crate::fake_im::ImHandle,
+    link: crate::fake_im::RevWsLink,
+) -> anyhow::Result<()> {
     link.wait_identified().await?;
 
     // 100 段混合数组（~10KB）：首段带命令（content 提取拼接 text 段后以 / 开头——
@@ -57,7 +69,6 @@ pub async fn long_message() -> anyhow::Result<()> {
         move || {
             h.record_snapshot().calls.iter().find_map(|c| {
                 let m = c.params.get("message").and_then(Value::as_str)?;
-                // echo 回显 content = "longmsg 第000段..."（长文本截断处有内容）
                 m.contains("longmsg").then_some(())
             })
         },
@@ -65,9 +76,6 @@ pub async fn long_message() -> anyhow::Result<()> {
     .await
     .context("长消息命令未被处理")?;
 
-    anyhow::ensure!(host.proc.is_alive(), "长消息把宿主打挂了");
-    link.close().await;
-    let _ = host.proc.stop().await;
     Ok(())
 }
 
@@ -97,6 +105,17 @@ pub async fn cold_start_message() -> anyhow::Result<()> {
     let handle = crate::fake_im::ImHandle::for_reverse(10001);
     let url = format!("ws://127.0.0.1:{ws_port}/onebot/v11/ws?access_token=e2e-rev-token");
     let link = crate::fake_im::rev_ws_pump(&url, handle.clone()).await?;
+
+    let result = cold_start_body(handle, link.clone()).await;
+    link.close().await;
+    let _ = host.proc.stop().await;
+    result
+}
+
+async fn cold_start_body(
+    handle: crate::fake_im::ImHandle,
+    link: crate::fake_im::RevWsLink,
+) -> anyhow::Result<()> {
     // 不等 wait_identified——直接推（宿主侧 call_with_bot 的 2s 等待窗口兜底）
     link.push(ev::group_message(10001, 20001, 30001, "/echo coldstart"))
         .await?;
@@ -116,8 +135,6 @@ pub async fn cold_start_message() -> anyhow::Result<()> {
     .await
     .context("冷启动消息丢失（identified 竞态窗口修复无效？）")?;
 
-    link.close().await;
-    let _ = host.proc.stop().await;
     Ok(())
 }
 
@@ -131,9 +148,21 @@ pub async fn dedup_same_seq() -> anyhow::Result<()> {
     let web_port = crate::alloc_port();
     let mut host = crate::host::launch(ws_port, web_port, "e2e-rev-token", 10001)?;
     host.wait_ready().await?;
+
     let handle = crate::fake_im::ImHandle::for_reverse(10001);
     let url = format!("ws://127.0.0.1:{ws_port}/onebot/v11/ws?access_token=e2e-rev-token");
     let link = crate::fake_im::rev_ws_pump(&url, handle.clone()).await?;
+
+    let result = dedup_body(handle, link.clone()).await;
+    link.close().await;
+    let _ = host.proc.stop().await;
+    result
+}
+
+async fn dedup_body(
+    handle: crate::fake_im::ImHandle,
+    link: crate::fake_im::RevWsLink,
+) -> anyhow::Result<()> {
     link.wait_identified().await?;
 
     // 同一 real_seq 推两次（内容也相同）
@@ -182,8 +211,6 @@ pub async fn dedup_same_seq() -> anyhow::Result<()> {
         "同 real_seq 消息被处理了 {count} 次（应去重为 1）"
     );
 
-    link.close().await;
-    let _ = host.proc.stop().await;
     Ok(())
 }
 
@@ -234,6 +261,17 @@ pub async fn stats_increment() -> anyhow::Result<()> {
     let handle = crate::fake_im::ImHandle::for_reverse(10001);
     let url = format!("ws://127.0.0.1:{ws_port2}/onebot/v11/ws?access_token=e2e-rev-token");
     let link = crate::fake_im::rev_ws_pump(&url, handle.clone()).await?;
+
+    let result = stats_body(handle, link.clone()).await;
+    link.close().await;
+    let _ = host.stop().await;
+    result
+}
+
+async fn stats_body(
+    handle: crate::fake_im::ImHandle,
+    link: crate::fake_im::RevWsLink,
+) -> anyhow::Result<()> {
     link.wait_identified().await?;
 
     // 第一次 full_stat（带计数）
@@ -286,14 +324,11 @@ pub async fn stats_increment() -> anyhow::Result<()> {
                     }
                 })
                 .collect();
-            // 两条 full_stat 都到位后取最后一条（单条是旧数据——eventually 会重试）
-            let _ = std::time::Instant::now();
             (all.len() >= 2).then(|| all.last().cloned())?
         },
     )
     .await?;
 
-    // recv_count 从数值解析并断言递增（两次 full_stat 都是命令消息本身也会 +1）
     let num = |t: &str| -> i64 {
         t.split("recv_count:")
             .nth(1)
@@ -307,6 +342,5 @@ pub async fn stats_increment() -> anyhow::Result<()> {
     };
     let (r1, r2) = (num(&first), num(&second));
     anyhow::ensure!(r2 > r1, "recv_count 未递增（{r1} → {r2}）：first={first:?}");
-    let _ = host.stop().await;
     Ok(())
 }

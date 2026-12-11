@@ -157,3 +157,90 @@ mod descriptor_snapshot_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! 这个插件没有自己的状态（`StatusPlugin` 只有一个 `host` 字段），
+    //! 也不解析任何配置：它的每条业务路径都以一次宿主调用结束，
+    //! 而宿主句柄在单测里造不出来。所以这里只有 5 条 —— 刻意不用重复断言凑数，
+    //! 缺口清单见 `.agents/docs/testing-round-7-plugins-builtin.md`。
+    use super::*;
+
+    fn plugin() -> StatusPlugin {
+        StatusPlugin {
+            host: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    #[tokio::test]
+    async fn configure_accepts_anything_because_there_is_nothing_to_configure() {
+        // 内置插件在宿主拉起时总会收到一次 Configure（哪怕 descriptor 没声明 config）。
+        // 若这里改成对未知字段报错，builtin.status 会在启动阶段就Attach失败。
+        let plugin = plugin();
+        for config in [
+            json!({}),
+            json!({"unexpected": true}),
+            Value::Null,
+            json!([]),
+        ] {
+            assert_eq!(
+                plugin.configure(config.clone()).await,
+                Ok(()),
+                "configure 必须无条件接受 {config}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn every_method_is_refused_because_nothing_is_exported() {
+        let plugin = plugin();
+        for method in ["status", "builtin.status.status", "", "get_stats"] {
+            let err = plugin
+                .invoke(method, json!({}), "external.echo")
+                .await
+                .expect_err("builtin.status 不导出任何方法");
+            assert_eq!(
+                err,
+                StructuredError::not_found("method is not exported"),
+                "方法 {method:?} 的错误值变了"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unrouted_listener_id_claims_nothing() {
+        let plugin = plugin();
+        let outcome = plugin
+            .handle("cmd.statuss", json!({"content": "nyanya"}), None, "t-1")
+            .await
+            .expect("不应报错");
+        assert!(!outcome.handled, "未注册的 listener_id 不能把消息占下来");
+    }
+
+    #[tokio::test]
+    async fn the_status_command_declines_until_the_host_is_attached() {
+        // 与 echo 的 cmd.echo 相反：宿主缺失时这里返回 handled=false，
+        // 所以「用户发了 nyanya 却什么都没回」是可被其它插件补救的。
+        // 这条同时是「无宿主时不谎报 handled」的护栏：改成 handled() 就会红。
+        let plugin = plugin();
+        for event in [
+            json!({"content": "nyanya"}),
+            json!({"content": "NYANYABOT", "message_type": "group", "group_id": 1}),
+            json!({"content": "nyanya", "message_type": "private", "user_id": 2}),
+        ] {
+            let outcome = plugin
+                .handle("cmd.status", event.clone(), None, "t-1")
+                .await
+                .expect("handle 不应报错");
+            assert!(!outcome.handled, "无宿主时不应对 {event} 上报 handled");
+        }
+    }
+
+    #[tokio::test]
+    async fn status_and_shutdown_give_the_bare_no_op_answers() {
+        // status() 是宿主判断插件存活的唯一入口，"OK" 这个字面量是协议约定。
+        let plugin = plugin();
+        assert_eq!(plugin.status().await.expect("status 不应报错"), "OK");
+        assert_eq!(plugin.shutdown().await, Ok(()));
+    }
+}
