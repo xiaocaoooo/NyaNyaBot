@@ -745,3 +745,350 @@ mod tests {
         );
     }
 }
+
+/// Satori 与 Milky 是一对对称的「响应体造型」实现，两边各自维护一张 action 表，
+/// 改一边忘另一边是这对文件的核心风险。本模块与
+/// `protocol/milky/response.rs` 末尾的 `pair_parity_tests` **成对维护**：
+/// 两边的 action 清单、payload 形状、断言顺序逐行对齐，只允许产出值不同。
+///
+/// 两个 `mod response` 都是私有模块且没有 `pub use`，跨文件的同一测试无法
+/// 同时 import 两个 `shape_onebot_data`，所以奇偶对照只能以「同名成对模块」的
+/// 形式落地，这是当前可见性下的最强形式。
+#[cfg(test)]
+mod pair_parity_tests {
+    use super::*;
+
+    /// 造型表覆盖的全部 action（与 milky 侧 `SHAPED_ACTIONS` 必须逐项相同）。
+    const SHAPED_ACTIONS: [&str; 10] = [
+        "get_login_info",
+        "get_group_info",
+        "get_group_list",
+        "get_group_member_info",
+        "get_group_member_list",
+        "get_stranger_info",
+        "get_msg",
+        "send_group_msg",
+        "send_private_msg",
+        "send_msg",
+    ];
+
+    /// 表外 action 的样本。payload 故意把两个协议造型表**会读的所有键**都塞进去，
+    /// 一旦被误分派，输出必然与输入不同，断言立刻失效。
+    fn poisonous() -> Value {
+        json!({
+            "uin": 1,
+            "self_id": 2,
+            "user": {"id": "9", "name": "n"},
+            "member": {"user_id": 6, "roles": [{"name": "群主"}]},
+            "group": {"group_id": 3},
+            "groups": [{"group_id": 4}],
+            "members": [{"user_id": 5}],
+            "message_seq": 7,
+            "message_scene": "group",
+            "nickname": "n",
+            "id": "8",
+            "data": [{"id": "9"}],
+            "roles": [{"name": "群主"}],
+        })
+    }
+
+    /// 逐 action 钉住**整个**产出对象：键集合、键序无关的取值、兜底值一次定死。
+    #[test]
+    fn shaped_table_rebuilds_every_covered_action() {
+        assert_eq!(
+            shape_onebot_data(
+                "get_login_info",
+                json!({"user": {"id": "10001", "name": "喵", "nick": "n"}, "self_id": "9", "junk": 1})
+            ),
+            json!({"nickname": "喵", "user_id": 10001})
+        );
+        assert_eq!(
+            shape_onebot_data(
+                "get_group_info",
+                json!({"id": "7001", "name": "g", "junk": 9, "member_count": 50, "max_member_count": 200})
+            ),
+            json!({"group_id": 7001, "group_name": "g", "member_count": 0, "max_member_count": 0})
+        );
+        assert_eq!(
+            shape_onebot_data(
+                "get_group_list",
+                json!({"data": [{"id": "1"}, {"name": "b"}], "next": "c"})
+            ),
+            json!([
+                {"group_id": 1, "group_name": "", "member_count": 0, "max_member_count": 0},
+                {"group_id": 0, "group_name": "b", "member_count": 0, "max_member_count": 0},
+            ])
+        );
+        assert_eq!(
+            shape_onebot_data(
+                "get_group_member_info",
+                json!({"user": {"id": "2", "name": "n", "nick": "nk"}, "name": "card", "nick": "nc",
+                         "roles": [{"id": "1", "name": "群主"}], "guild_id": "9", "junk": 1})
+            ),
+            json!({"group_id": 9, "user_id": 2, "nickname": "n", "card": "card", "role": "owner"})
+        );
+        assert_eq!(
+            shape_onebot_data(
+                "get_group_member_list",
+                json!({"data": [{"user": {"id": "1"}, "roles": []},
+                                {"user": {"id": "2"}, "roles": [{"name": "打杂的"}]}]})
+            ),
+            json!([
+                {"group_id": 0, "user_id": 1, "nickname": "", "card": "", "role": "member"},
+                {"group_id": 0, "user_id": 2, "nickname": "", "card": "", "role": "admin"},
+            ])
+        );
+        assert_eq!(
+            shape_onebot_data(
+                "get_stranger_info",
+                json!({"id": "42", "name": "n", "nick": "nk", "sex": "male", "age": 18})
+            ),
+            json!({"user_id": 42, "nickname": "n", "sex": "", "age": 0})
+        );
+        assert_eq!(
+            shape_onebot_data(
+                "get_msg",
+                json!({"id": "9001", "channel": {"id": "7001", "type": 0},
+                       "user": {"id": "42", "name": "阿喵"},
+                       "member": {"nick": "名片", "roles": [{"name": "管理员"}]},
+                       "created_at": 1_700_000_000_123_i64})
+            ),
+            json!({
+                "message_id": 9001,
+                "message_type": "group",
+                "group_id": 7001,
+                "user_id": 42,
+                "time": 1_700_000_000_i64,
+                "message": [],
+                "raw_message": "",
+                "sender": {"user_id": 42, "nickname": "阿喵", "card": "名片", "role": "admin"},
+            })
+        );
+        for action in ["send_group_msg", "send_private_msg", "send_msg"] {
+            assert_eq!(
+                shape_onebot_data(
+                    action,
+                    json!([{"id": "9010", "content": "hi"}, {"id": "9011"}])
+                ),
+                json!({"message_id": 9010}),
+                "action={action}"
+            );
+        }
+    }
+
+    /// 表外 action 必须逐字节原样透传；清单与 milky 侧完全相同。
+    #[test]
+    fn actions_outside_the_table_are_passed_through_byte_identical() {
+        let data = poisonous();
+        for action in [
+            "get_friend_list",
+            "get_status",
+            "get_version_info",
+            "get_group_member_profile",
+            "set_group_kick",
+            "delete_msg",
+            "set_msg_emoji_like",
+            "get_capabilities",
+            // 前缀相同但不是表内名字
+            "get_msgs",
+            "get_login_info2",
+            "get_group_info_list",
+            // native 逃生门的名字永远不该被造型
+            "native:api/get_login_info",
+            "api/get_login_info",
+        ] {
+            assert_eq!(
+                shape_onebot_data(action, data.clone()),
+                data,
+                "action={action} 不在造型表内，必须原样透传"
+            );
+        }
+    }
+
+    /// `sender` 的角色兜底方向：**任何**拿不到 `member` 对象的情形都给 `member`。
+    /// 这是与 Milky 侧的**已知分歧**（Milky 的私聊/临时 sender 给空串），本测试把
+    /// 分歧钉成显式契约：谁把某一侧统一掉，谁就必须同时改两个模块并说明插件侧
+    /// 的权限判定逻辑。
+    #[test]
+    fn every_sender_without_a_member_object_gets_the_member_role() {
+        // 私聊：只有 user，没有 member
+        let got = shape_onebot_data(
+            "get_msg",
+            json!({"id": "1", "channel": {"id": "555", "type": 1}, "user": {"id": "555", "name": "某人"}}),
+        );
+        assert_eq!(
+            got["sender"],
+            json!({"user_id": 555, "nickname": "某人", "card": "某人", "role": "member"})
+        );
+        // 群聊：同样没有 member
+        let got = shape_onebot_data(
+            "get_msg",
+            json!({"id": "1", "channel": {"id": "7001", "type": 0}, "user": {"id": "42", "name": "甲"}}),
+        );
+        assert_eq!(
+            got["sender"],
+            json!({"user_id": 42, "nickname": "甲", "card": "甲", "role": "member"})
+        );
+        // member 显式为 null 与键缺失同形：都算「没有 member」
+        let with_null = shape_onebot_data(
+            "get_msg",
+            json!({"id": "1", "channel": {"id": "7001", "type": 0},
+                   "user": {"id": "7", "name": "n"}, "member": Value::Null}),
+        );
+        let without_key = shape_onebot_data(
+            "get_msg",
+            json!({"id": "1", "channel": {"id": "7001", "type": 0}, "user": {"id": "7", "name": "n"}}),
+        );
+        assert_eq!(
+            with_null["sender"], without_key["sender"],
+            "member 的 null 与缺失必须同形"
+        );
+        assert_eq!(with_null["sender"]["role"], json!("member"));
+        // 连 user 都没有：id 落 0，role 依旧是 member 而不是空串
+        let got = shape_onebot_data(
+            "get_msg",
+            json!({"id": "1", "channel": {"id": "7001", "type": 0}}),
+        );
+        assert_eq!(
+            got["sender"],
+            json!({"user_id": 0, "nickname": "", "card": "", "role": "member"})
+        );
+        // sender 的键集合恒为 4 个，不随场景增减（与 milky 的 sender 同形）
+        for data in [
+            json!({"id": "1", "channel": {"id": "555", "type": 1}}),
+            json!({"id": "1", "channel": {"id": "7001", "type": 0}, "user": {"id": "1"}}),
+            json!({"id": "1", "channel": {"id": "7001", "type": 0}, "member": {"roles": []}}),
+        ] {
+            let got = shape_onebot_data("get_msg", data.clone());
+            let keys: Vec<&str> = got["sender"]
+                .as_object()
+                .expect("sender 必须是对象")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys, ["card", "nickname", "role", "user_id"], "输入 {data}");
+        }
+    }
+
+    /// 类型不符的 id 会先经 `js_string` 再折成 63 位 FNV-1a **正数**，而不是像
+    /// Milky 的 `int_of` 那样落到 0 哨兵。后果必须写清：插件用「等于 0 表示缺失」
+    /// 的判断，在 Satori 链路上会把垃圾值当成真实 id 用出去。
+    /// 溢出行为与 Milky 对称：u64 上界回绕成 -1。
+    #[test]
+    fn type_mismatched_ids_fold_to_a_hash_instead_of_the_missing_sentinel() {
+        // 期望值 = FNV-1a 64 位哈希去掉最高位，逐字复算自 satori_translate::id_from_str
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"id": true}))["group_id"],
+            json!(6_583_304_908_937_478_053_i64),
+            "布尔 id 折成的是 js_string 结果 true 的哈希"
+        );
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"id": [1, 2]}))["group_id"],
+            json!(7_643_436_694_368_528_822_i64),
+            "数组 id 折成其 JSON 文本的哈希"
+        );
+        assert_eq!(
+            shape_onebot_data("get_stranger_info", json!({"id": {"n": 1}}))["user_id"],
+            json!(902_357_593_452_078_752_i64)
+        );
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"id": 12.5}))["group_id"],
+            json!(2_261_995_520_632_798_587_i64),
+            "浮点 id 不走四舍五入，走文本哈希"
+        );
+        // 只有 null 与空白串才是缺失哨兵
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"id": Value::Null}))["group_id"],
+            json!(0)
+        );
+        // 溢出与 milky 对称：数字超 i64 上界时 `as i64` 回绕
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"id": u64::MAX}))["group_id"],
+            json!(-1)
+        );
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"id": i64::MAX}))["group_id"],
+            json!(i64::MAX)
+        );
+        // 字符串形式的超界值同样回绕：js_string 之后仍然 parse 成 u64
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"id": "18446744073709551615"}))["group_id"],
+            json!(-1)
+        );
+        // 负数原样，不饱和到 0
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"id": "-42"}))["group_id"],
+            json!(-42)
+        );
+    }
+
+    /// Satori 契约里不存在的字段即使出现在 payload 上也**不许**读出来。
+    /// Milky 的 `group_object` 会老老实实读 `member_count`，这里恒为 0 ——
+    /// 这是最容易被「顺手补上」的一侧，补上之后同一 action 在两条链路给出
+    /// 不同数值，且没有任何其它测试会红。
+    #[test]
+    fn member_counts_present_in_the_payload_are_still_reported_as_zero() {
+        let payload = json!({"id": "1", "name": "g", "member_count": 50, "max_member_count": 200});
+        assert_eq!(
+            shape_onebot_data("get_group_info", payload.clone()),
+            json!({"group_id": 1, "group_name": "g", "member_count": 0, "max_member_count": 0})
+        );
+        let got = shape_onebot_data("get_group_list", json!({"data": [payload]}));
+        let groups = got.as_array().expect("必须是数组");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0],
+            json!({"group_id": 1, "group_name": "g", "member_count": 0, "max_member_count": 0})
+        );
+        // 群成员对象的键集合恒为 5 个：sender_object 的 4 个加补上去的 group_id
+        let got = shape_onebot_data("get_group_member_info", json!({"user": {"id": "1"}}));
+        let keys: Vec<&str> = got
+            .as_object()
+            .expect("必须是对象")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["card", "group_id", "nickname", "role", "user_id"]);
+    }
+
+    /// 空值、缺失、空表三类退化输入不许改变产出形状：null 仍是 null，
+    /// 列表永远是数组（绝不给 null），空串与键缺失同形，unicode 逐字保留。
+    #[test]
+    fn empty_null_and_unicode_inputs_keep_the_output_shape_stable() {
+        for action in SHAPED_ACTIONS {
+            assert!(
+                shape_onebot_data(action, Value::Null).is_null(),
+                "action={action} 的 null 必须原样返回，不许造全零对象"
+            );
+        }
+        // 两个列表 action 共用 data 包裹键，四种退化形状都必须给空数组
+        for data in [
+            json!({"data": []}),
+            json!({"data": Value::Null}),
+            json!({"data": "x"}),
+            json!([]),
+            json!({}),
+        ] {
+            assert_eq!(
+                shape_onebot_data("get_group_list", data.clone()),
+                json!([]),
+                "输入 {data} 必须落成空数组"
+            );
+            assert_eq!(
+                shape_onebot_data("get_group_member_list", data.clone()),
+                json!([]),
+                "输入 {data} 必须落成空数组"
+            );
+        }
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"id": "1", "name": ""})),
+            shape_onebot_data("get_group_info", json!({"id": "1"})),
+            "空串与键缺失必须同形"
+        );
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"id": "1", "name": "  群 🐱  "}))["group_name"],
+            json!("  群 🐱  "),
+            "群名里的空白与 emoji 必须逐字保留，造型层不 trim"
+        );
+    }
+}

@@ -673,3 +673,353 @@ mod tests {
         assert_eq!(got["age"], json!(0));
     }
 }
+
+/// Milky 与 Satori 是一对对称的「响应体造型」实现，两边各自维护一张 action 表，
+/// 改一边忘另一边是这对文件的核心风险。本模块与
+/// `protocol/satori/response.rs` 末尾的 `pair_parity_tests` **成对维护**：
+/// 两边的 action 清单、payload 形状、断言顺序逐行对齐，只允许产出值不同。
+/// 任一侧擅自增删 action、改动兜底方向或字段语义，对应模块就会红，
+/// 从而强制改的人同时看另一侧。
+///
+/// 两个 `mod response` 都是私有模块且没有 `pub use`，跨文件的同一测试无法
+/// 同时 import 两个 `shape_onebot_data`，所以奇偶对照只能以「同名成对模块」的
+/// 形式落地，这是当前可见性下的最强形式。
+#[cfg(test)]
+mod pair_parity_tests {
+    use super::*;
+
+    /// 造型表覆盖的全部 action（与 satori 侧 `SHAPED_ACTIONS` 必须逐项相同）。
+    const SHAPED_ACTIONS: [&str; 10] = [
+        "get_login_info",
+        "get_group_info",
+        "get_group_list",
+        "get_group_member_info",
+        "get_group_member_list",
+        "get_stranger_info",
+        "get_msg",
+        "send_group_msg",
+        "send_private_msg",
+        "send_msg",
+    ];
+
+    /// 表外 action 的样本。payload 故意把两个协议造型表**会读的所有键**都塞进去，
+    /// 一旦被误分派，输出必然与输入不同，断言立刻失效。
+    fn poisonous() -> Value {
+        json!({
+            "uin": 1,
+            "self_id": 2,
+            "user": {"id": "9", "name": "n"},
+            "member": {"user_id": 6, "role": "owner"},
+            "group": {"group_id": 3},
+            "groups": [{"group_id": 4}],
+            "members": [{"user_id": 5}],
+            "message_seq": 7,
+            "message_scene": "group",
+            "nickname": "n",
+            "id": "8",
+            "data": [{"id": "9"}],
+            "roles": [{"name": "群主"}],
+        })
+    }
+
+    /// 逐 action 钉住**整个**产出对象：键集合、键序无关的取值、兜底值一次定死。
+    #[test]
+    fn shaped_table_rebuilds_every_covered_action() {
+        assert_eq!(
+            shape_onebot_data(
+                "get_login_info",
+                json!({"uin": 10001, "nickname": "喵", "extra": 1})
+            ),
+            json!({"nickname": "喵", "user_id": 10001})
+        );
+        assert_eq!(
+            shape_onebot_data(
+                "get_group_info",
+                json!({"group": {"group_id": 1, "group_name": "g", "member_count": 2,
+                                   "max_member_count": 3, "junk": 9}})
+            ),
+            json!({"group_id": 1, "group_name": "g", "member_count": 2, "max_member_count": 3})
+        );
+        assert_eq!(
+            shape_onebot_data(
+                "get_group_list",
+                json!({"groups": [{"group_id": 1}, {"group_name": "b"}]})
+            ),
+            json!([
+                {"group_id": 1, "group_name": "", "member_count": 0, "max_member_count": 0},
+                {"group_id": 0, "group_name": "b", "member_count": 0, "max_member_count": 0},
+            ])
+        );
+        assert_eq!(
+            shape_onebot_data(
+                "get_group_member_info",
+                json!({"member": {"group_id": 1, "user_id": 2, "nickname": "n", "card": "c",
+                                  "role": "ADMIN", "junk": 1}})
+            ),
+            json!({"group_id": 1, "user_id": 2, "nickname": "n", "card": "c", "role": "admin"})
+        );
+        assert_eq!(
+            shape_onebot_data(
+                "get_group_member_list",
+                json!({"members": [{"role": "owner"}, {"user_id": 5}]})
+            ),
+            json!([
+                {"group_id": 0, "user_id": 0, "nickname": "", "card": "", "role": "owner"},
+                {"group_id": 0, "user_id": 5, "nickname": "", "card": "", "role": "member"},
+            ])
+        );
+        assert_eq!(
+            shape_onebot_data(
+                "get_stranger_info",
+                json!({"nickname": "n", "sex": "male", "age": 18, "uin": 7})
+            ),
+            json!({"user_id": 0, "nickname": "n", "sex": "male", "age": 18})
+        );
+        assert_eq!(
+            shape_onebot_data(
+                "get_msg",
+                json!({"message": {"message_scene": "group", "peer_id": 1, "sender_id": 2,
+                                   "message_seq": 3, "time": 4}})
+            ),
+            json!({
+                "message_id": 3,
+                "message_type": "group",
+                "group_id": 1,
+                "user_id": 2,
+                "time": 4,
+                "message": [],
+                "raw_message": "",
+                "sender": {"user_id": 2, "nickname": "", "card": "", "role": "member"},
+            })
+        );
+        for action in ["send_group_msg", "send_private_msg", "send_msg"] {
+            assert_eq!(
+                shape_onebot_data(action, json!({"message_seq": 7, "time": 8, "junk": 9})),
+                json!({"message_id": 7}),
+                "action={action}"
+            );
+        }
+    }
+
+    /// 表外 action 必须逐字节原样透传；清单与 satori 侧完全相同。
+    #[test]
+    fn actions_outside_the_table_are_passed_through_byte_identical() {
+        let data = poisonous();
+        for action in [
+            "get_friend_list",
+            "get_status",
+            "get_version_info",
+            "get_group_member_profile",
+            "set_group_kick",
+            "delete_msg",
+            "set_msg_emoji_like",
+            "get_capabilities",
+            // 前缀相同但不是表内名字
+            "get_msgs",
+            "get_login_info2",
+            "get_group_info_list",
+            // native 逃生门的名字永远不该被造型
+            "native:api/get_login_info",
+            "api/get_login_info",
+        ] {
+            assert_eq!(
+                shape_onebot_data(action, data.clone()),
+                data,
+                "action={action} 不在造型表内，必须原样透传"
+            );
+        }
+    }
+
+    /// `sender` 的角色兜底方向：只有群聊给 `member`，私聊/临时/未知场景给**空串**。
+    /// 这是与 Satori 侧的**已知分歧**（Satori 的 `sender_object` 在没有 `member` 时
+    /// 一律给 `member`），本测试把分歧钉成显式契约：谁把某一侧统一掉，谁就必须
+    /// 同时改两个模块并说明插件侧的判定逻辑。
+    #[test]
+    fn only_the_group_scene_gets_a_role_and_the_others_stay_empty() {
+        let base = |scene: &str| {
+            json!({"message": {"message_scene": scene, "peer_id": 11, "sender_id": 9,
+                               "group": {"group_id": 12}}})
+        };
+        for scene in ["friend", "temp", "channel", ""] {
+            let got = shape_onebot_data("get_msg", base(scene));
+            assert_eq!(
+                got["sender"],
+                json!({"user_id": 9, "nickname": "", "card": "", "role": ""}),
+                "scene={scene:?}"
+            );
+        }
+        // 群聊缺 group_member 时收紧到 member，绝不留空让插件误判权限
+        assert_eq!(
+            shape_onebot_data("get_msg", base("group"))["sender"]["role"],
+            json!("member")
+        );
+        // sender 的键集合恒为 4 个，不随场景增减（与 satori 的 sender_object 同形）
+        for scene in ["friend", "temp", "group", "channel", ""] {
+            let got = shape_onebot_data("get_msg", base(scene));
+            let keys: Vec<&str> = got["sender"]
+                .as_object()
+                .expect("sender 必须是对象")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                keys,
+                ["card", "nickname", "role", "user_id"],
+                "scene={scene:?}"
+            );
+        }
+    }
+
+    /// 取数原语在**造型后的字段**上的表现：类型不符与浮点一律降到 0（缺失哨兵），
+    /// 越界的 u64 回绕成负数而不是报错或饱和。与 Satori 侧的「折叠成 FNV 正数」
+    /// 是有意分歧，见 satori/response.rs 的 `type_mismatched_ids_fold_to_a_hash`。
+    #[test]
+    fn malformed_and_out_of_range_ids_degrade_to_zero_or_wrap() {
+        for bad in [
+            json!(true),
+            json!(false),
+            json!([1, 2]),
+            json!({"n": 1}),
+            json!(12.5),
+        ] {
+            assert_eq!(
+                shape_onebot_data("get_group_info", json!({"group_id": bad.clone()}))["group_id"],
+                json!(0),
+                "类型不符的 id 必须落在 0 哨兵，实际输入 {bad}"
+            );
+        }
+        assert_eq!(
+            shape_onebot_data(
+                "get_group_member_info",
+                json!({"member": {"user_id": {"n": 1}}})
+            )["user_id"],
+            json!(0)
+        );
+        // 十进制字符串（含负数）吃下；非十进制一律 0，Satori 会把它们折成 hash
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"group_id": "-42"}))["group_id"],
+            json!(-42)
+        );
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"group_id": "12.5"}))["group_id"],
+            json!(0)
+        );
+        // 溢出：u64 上界走 `as i64` 回绕成 -1；i64 上界原样；负序号不饱和
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"group_id": u64::MAX}))["group_id"],
+            json!(-1)
+        );
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"group_id": i64::MAX}))["group_id"],
+            json!(i64::MAX)
+        );
+        assert_eq!(
+            shape_onebot_data("send_msg", json!({"message_seq": -9})),
+            json!({"message_id": -9})
+        );
+    }
+
+    /// 空值、缺失、空表三类退化输入不许改变产出形状：null 仍是 null，
+    /// 列表永远是数组（绝不给 null，插件直接取长度会炸），空串与键缺失同形，
+    /// unicode 与空白逐字保留（造型层不 trim，只有 action 名 trim）。
+    #[test]
+    fn empty_null_and_unicode_inputs_keep_the_output_shape_stable() {
+        for action in SHAPED_ACTIONS {
+            assert!(
+                shape_onebot_data(action, Value::Null).is_null(),
+                "action={action} 的 null 必须原样返回，不许造全零对象"
+            );
+        }
+        for data in [
+            json!({"groups": []}),
+            json!({"groups": Value::Null}),
+            json!({"groups": "x"}),
+            json!([]),
+            json!({}),
+        ] {
+            assert_eq!(
+                shape_onebot_data("get_group_list", data.clone()),
+                json!([]),
+                "输入 {data} 必须落成空数组"
+            );
+        }
+        for data in [
+            json!({"members": []}),
+            json!({"members": Value::Null}),
+            json!([]),
+            json!({}),
+        ] {
+            assert_eq!(
+                shape_onebot_data("get_group_member_list", data.clone()),
+                json!([]),
+                "输入 {data} 必须落成空数组"
+            );
+        }
+        // 裸数组（非空）也必须被认出来，不能因为少了包裹键就退化成空表
+        assert_eq!(
+            shape_onebot_data("get_group_list", json!([{"group_id": 7}])),
+            json!([{"group_id": 7, "group_name": "", "member_count": 0, "max_member_count": 0}]),
+            "没有包裹键时 data 自己就是列表"
+        );
+        assert_eq!(
+            shape_onebot_data(
+                "get_group_member_list",
+                json!([{"user_id": 8, "role": "owner"}])
+            ),
+            json!([{"group_id": 0, "user_id": 8, "nickname": "", "card": "", "role": "owner"}]),
+            "没有包裹键时 data 自己就是列表"
+        );
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"group_id": 1, "group_name": ""})),
+            shape_onebot_data("get_group_info", json!({"group_id": 1})),
+            "空串与键缺失必须同形"
+        );
+        assert_eq!(
+            shape_onebot_data("get_group_info", json!({"group_name": "  群 🐱  "})),
+            json!({"group_id": 0, "group_name": "  群 🐱  ", "member_count": 0, "max_member_count": 0}),
+            "群名里的空白与 emoji 必须逐字保留"
+        );
+    }
+
+    /// 群聊场景的 `group_id` **只**来自顶层 `peer_id`，嵌套的 `group.group_id` 被丢弃。
+    /// Satori 侧同样只有一条取数路径（`channel.id`），两边都是「单一来源、宁缺勿猜」。
+    /// 本测试由变异自检逼出来：在此之前，往这一行上加一个「peer_id 没有就读嵌套
+    /// group」的兜底，整套测试全绿 —— 那会让同一 action 在两条链路上给出不同数字。
+    #[test]
+    fn group_scene_group_id_is_taken_from_peer_id_only() {
+        // 只有嵌套 group、没有 peer_id：必须是 0，不许从嵌套对象凑数
+        assert_eq!(
+            shape_onebot_data(
+                "get_msg",
+                json!({"message": {"message_scene": "group", "sender_id": 9,
+                                   "group": {"group_id": 12}}})
+            )["group_id"],
+            json!(0)
+        );
+        // 两者都有且不一致：peer_id 赢，嵌套值不得靠取大/取小翻盘
+        assert_eq!(
+            shape_onebot_data(
+                "get_msg",
+                json!({"message": {"message_scene": "group", "peer_id": 11, "sender_id": 9,
+                                   "group": {"group_id": 12}}})
+            )["group_id"],
+            json!(11)
+        );
+        assert_eq!(
+            shape_onebot_data(
+                "get_msg",
+                json!({"message": {"message_scene": "group", "peer_id": 11, "sender_id": 9,
+                                   "group": {"group_id": 3}}})
+            )["group_id"],
+            json!(11)
+        );
+        // 没有 message 包装时同样只认顶层 peer_id
+        assert_eq!(
+            shape_onebot_data(
+                "get_msg",
+                json!({"message_scene": "group", "group": {"group_id": 5}})
+            )["group_id"],
+            json!(0)
+        );
+    }
+}
