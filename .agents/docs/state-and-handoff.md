@@ -89,8 +89,12 @@
   做之前要先确认磁盘能承受。
 - 已被判定**不值得铺**：`xtask`（I/O 构建脚本）、`pluginhost/lazy.rs`、`web/plugins_api.rs`
   （密度已够）、`dedup/mod.rs` 与 `util/overrides.rs`（现有断言真实锁定语义，取证已核对具体测试名）。
-- **`handle()` 三处调用点无超时**（`plugin_runtime.rs:148-167`、`dispatch/mod.rs:145/299`、
-  `lazy.rs:133-150`）是比再加测试更值钱的事，但属生产改动。
+- **`handle()` 路径上没有任何超时**（三处锚点均已逐条打开核实，注意它们分属两个仓库）：
+  `../nyanyabot-proto/src/plugin_runtime.rs:148-167`（`handle` RPC 直接 `await` 插件实现，
+  该文件 `timeout` 出现 0 次）、`crates/nyanyabot/src/dispatch/mod.rs:145` 与 `:299`
+  （裸 `.await`，该文件 `timeout` 0 次）、`crates/nyanyabot/src/pluginhost/lazy.rs:128`（invoke）
+  与 `:146`（handle，该文件内 `timeout` 只有休眠用的 `sleep_timeout_secs`）。
+  这是比再加测试更值钱的事，但属生产改动。
 
 ## 六、协调者自己的错误记录（防止重犯）
 
@@ -116,6 +120,28 @@
 - 授权改动任何"正在被别人使用的共享件"之前，先确认现在有谁在用它。
 - 单次读数不得当状态用：读数必须配对（前后两次 + 现场有无构建），配不上的只记录不结论。
 - 跑任何检查器**不许截尾输出**，尤其是自己写来防自己的那个。
+
+## 六之一、第 8 次错误：**纠错时把正确的引用判成虚构**
+
+本轮我怀疑子代理引用的 `plugin_runtime.rs:148-167` 不存在，因为在宿主仓库里
+`find crates -name plugin_runtime.rs` 无结果，`sed` 也报 `No such file or directory`。
+我据此在会话与任务队列里写下"该文件不存在"。
+
+**实际是错的**：该文件在**同级独立仓库 `nyanyabot-proto/src/plugin_runtime.rs`**（设计文档
+正文一直带 crate 前缀书写），打开后第 148-167 行正是 `handle` RPC 直接 `await` 插件实现、
+且整个文件 `timeout` 出现 0 次 —— **子代理的三条锚点全部准确**。
+
+**这一类比前七类危险**：前七次是"依据不足就下结论"，最多让结论晚一点成立；
+这一次是**主动修改一个本来正确的记录**，而且改完写进了持久载体（任务队列），
+如果没人再查，后人会基于我的"更正"去找一个不存在的行号。
+
+由此加一条规矩：
+
+- **判定"某锚点不存在"之前，必须先确认搜索范围覆盖了所有仓库。** 本工作区至少有
+  三个 git 仓库互相引用：`NyaNyaBot-wt`、`../nyanyabot-proto`（宿主与插件**共享**的
+  协议 crate）、`../NyaNyaBotConnect`。带 crate 前缀的路径要按前缀去对应仓库找。
+- **撤回自己的错误结论时，要连同它已经扩散到的载体一起改**（本轮：会话陈述、任务队列，
+  以及本文档），不能只改最新一处。
 
 ## 六之二、第十三轮验收缺口的闭合情况
 
