@@ -16,7 +16,7 @@
 
 **推远端前必须先 `git merge origin/main`**（把 `4fded79` 收进来），否则 PR 会显示 out-of-date。
 
-已合并进主干的成果（PR #28）：宿主 lib 476 → 941、Connect `main.rs` 0 → 21、e2e 34 场景、
+已合并进主干的成果（PR #28）：宿主 lib 476 → 941、Connect `NyaNyaBotConnect/src/main.rs` 0 → 21 测、e2e 34 场景、
 六个插件 crate 4 → 100 测、两个门禁工具的假绿缺陷修复。`59088a2` 之后为 947。
 
 ## 二、验收工具链现状
@@ -90,7 +90,7 @@
 - 已被判定**不值得铺**：`xtask`（I/O 构建脚本）、`pluginhost/lazy.rs`、`web/plugins_api.rs`
   （密度已够）、`dedup/mod.rs` 与 `util/overrides.rs`（现有断言真实锁定语义，取证已核对具体测试名）。
 - **`handle()` 路径上没有任何超时**（三处锚点均已逐条打开核实，注意它们分属两个仓库）：
-  `../nyanyabot-proto/src/plugin_runtime.rs:148-167`（`handle` RPC 直接 `await` 插件实现，
+  `nyanyabot-proto/src/plugin_runtime.rs:148-167`（`handle` RPC 直接 `await` 插件实现，
   该文件 `timeout` 出现 0 次）、`crates/nyanyabot/src/dispatch/mod.rs:145` 与 `:299`
   （裸 `.await`，该文件 `timeout` 0 次）、`crates/nyanyabot/src/pluginhost/lazy.rs:128`（invoke）
   与 `:146`（handle，该文件内 `timeout` 只有休眠用的 `sleep_timeout_secs`）。
@@ -137,9 +137,16 @@
 
 由此加一条规矩：
 
-- **判定"某锚点不存在"之前，必须先确认搜索范围覆盖了所有仓库。** 本工作区至少有
-  三个 git 仓库互相引用：`NyaNyaBot-wt`、`../nyanyabot-proto`（宿主与插件**共享**的
-  协议 crate）、`../NyaNyaBotConnect`。带 crate 前缀的路径要按前缀去对应仓库找。
+- **判定"某锚点不存在"之前，必须先确认搜索范围覆盖了全部代码来源。** 本工作区的代码来自
+  **两个 git 仓库 + 一个非 git 目录**：`NyaNyaBot-wt`（宿主与全部插件 crate）、
+  `nyanyabot-proto`（宿主与插件**共享**的协议 crate，独立 git 仓库，被两个检出以 `path`
+  依赖共用）、`NyaNyaBotConnect`（**不是 git 仓库**，实测 `git -C` 报 `not a git repository`，
+  也**没有** `.git` —— 正因如此才有 `verify-snapshot-untouched.py` 的快照比对模式）。
+  带 crate 前缀的路径要按前缀去对应来源找；写成 `../xxx/` 的形式机器无法定位，
+  应写成 `仓库名/路径` 的限定形式。
+- **同一次纠错里我自己又犯了一次同类错**：上一条提交信息里把 Connect 写成"git 仓库"，
+  而我早在建 `verify-snapshot-untouched.py` 时就知道它不在 git 下。**知道和会用是两回事** ——
+  凡是把事实写进"规矩"这类长期文本时，也要像写结论一样当场核一遍。
 - **撤回自己的错误结论时，要连同它已经扩散到的载体一起改**（本轮：会话陈述、任务队列，
   以及本文档），不能只改最新一处。
 
