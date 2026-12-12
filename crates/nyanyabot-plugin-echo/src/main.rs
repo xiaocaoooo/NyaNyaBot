@@ -9,6 +9,16 @@ use parking_lot::RwLock as SyncRwLock;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
+
+/// `/echo <文字>` 的命令匹配正则：首次使用时编译一次、之后复用。
+///
+/// 此前这行 `regex::Regex::new(...)` 写在 `handle()` 内部，等于每收到一条匹配消息就重新编译
+/// 一次正则自动机。插件是常驻进程、`handle()` 是热路径，编译产物也不会被释放，
+/// 因此这部分内存是纯浪费。字面量正则的编译结果恒定，不存在运行期变化。
+static ECHO_CMD_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^/?echo\s+(.+)$")
+        .expect("`^/?echo\\s+(.+)$` 是字面量正则，编译不可能失败")
+});
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -147,8 +157,7 @@ impl EchoPlugin {
             .unwrap_or_default();
         if text.is_empty()
             && let Some(content) = event_raw.get("content").and_then(|v| v.as_str())
-            && let Ok(re) = regex::Regex::new(r"^/?echo\s+(.+)$")
-            && let Some(caps) = re.captures(content)
+            && let Some(caps) = ECHO_CMD_RE.captures(content)
             && let Some(g) = caps.get(1)
         {
             text = g.as_str().to_string();
@@ -531,5 +540,76 @@ mod tests {
         let plugin = plugin_with_prefix("");
         assert_eq!(plugin.status().await.expect("status 不应报错"), "OK");
         assert_eq!(plugin.shutdown().await, Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod regex_reuse_equivalence_tests {
+    //! 证明「`handle()` 内每次 `Regex::new`」与「复用 `LazyLock` 共享实例」在语义上完全等价。
+    //!
+    //! 这里刻意**不写死期望值**（不猜"`echo  ` 到底匹不匹配"），而是把同一批输入同时喂给
+    //! 两种写法并要求输出逐项相同 —— 对一个纯重构来说，这才是有效的等价性证明；
+    //! 猜出来的期望值只能证明"代码和我猜的一样"，不能证明"改动前后一样"。
+
+    use super::ECHO_CMD_RE;
+
+    fn grab_with_shared(s: &str) -> Option<String> {
+        ECHO_CMD_RE
+            .captures(s)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string())
+    }
+
+    fn grab_with_per_call(s: &str) -> Option<String> {
+        let re = regex::Regex::new(r"^/?echo\s+(.+)$").expect("字面量正则");
+        re.captures(s)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string())
+    }
+
+    #[test]
+    fn shared_regex_is_equivalent_to_per_call_regex() {
+        let corpus = [
+            "echo hello world",
+            "/echo hi",
+            "echo    spaced   out",
+            "echo\tp tabbed",
+            "echo 中文 参数",
+            "echo",
+            "echo ",
+            "echo  ",
+            "reply me",
+            "Echo Caps",
+            "ECHO shout",
+            "xecho leading",
+            "/Echo Mixed",
+            "echo one\ntwo",
+            "echo trailing\n",
+            "",
+            "/",
+            "echo  ",
+        ];
+        let mut matched = 0usize;
+        for s in corpus {
+            let old = grab_with_per_call(s);
+            let new = grab_with_shared(s);
+            assert_eq!(old, new, "两种写法在输入 {s:?} 上出现语义漂移");
+            if new.is_some() {
+                matched += 1;
+            }
+        }
+        // 防止语料退化成一堆"全不匹配"导致上面的循环空转通过。
+        assert!(
+            matched >= 5,
+            "语料里至少应有 5 条命中，实际 {matched} 条 —— 说明测试输入本身出了问题"
+        );
+    }
+
+    #[test]
+    fn shared_regex_captures_the_payload_after_the_command() {
+        // 唯一可以写死期望的部分：命中时捕获的必须是命令之后的正文本身。
+        assert_eq!(grab_with_shared("echo hello world").as_deref(), Some("hello world"));
+        assert_eq!(grab_with_shared("/echo hi").as_deref(), Some("hi"));
+        assert_eq!(grab_with_shared("echo 中文 参数").as_deref(), Some("中文 参数"));
     }
 }
