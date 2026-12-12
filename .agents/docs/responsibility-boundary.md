@@ -84,8 +84,14 @@ NyaNyaBot 翻译 | Connect 瘦，只做透传 | NyaNyaBot 要同时维护 4 套�
 ### 代价与缓解
 代价：Connect 与 NyaNyaBot 必须对「OneBot 形状」有一致定义。
 
-缓解：复用现有三个适配器的翻译代码作为 Connect 的实现参考（`protocol/milky/translate.rs`、
-`protocol/satori/translate.rs`、以及各自的 `response.rs`），必要时抽成共享 crate。
+缓解：复用现有适配器的翻译/整形代码作为 Connect 的实现参考。注意两侧结构**并不对称**
+（本节早先写作 `protocol/satori/translate.rs`，该文件不存在，已更正）：milky 侧有独立的
+`protocol/milky/translate.rs`（实测 2746 行）；satori 侧目录下只有 `api.rs`、`mod.rs`、
+`response.rs` 三个文件，其中 `protocol/satori/response.rs` 承担 OneBot 形状整形
+（`pub fn shape_onebot_data(action, data)` 及其下的 `login_info` / `group_info` /
+`message` / `send_result` 等），`protocol/satori/api.rs` 承担 HTTP 响应归一
+（`fn normalize_response(status, body)`），适配器本体在 `protocol/satori/mod.rs`
+（`SatoriAdapter` / `SatoriSettings`）。必要时抽成共享 crate。
 
 > 这是一个后续可优化点：把翻译层抽成 `nyanyabot-protocol-translate` 之类的共享 crate，
 > 供 NyaNyaBot 的适配器与 Connect 同时依赖，避免两处实现漂移。**但 v0 先不抽**，
