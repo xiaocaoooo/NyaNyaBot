@@ -76,7 +76,44 @@
 - 未 push、未使用任何 gh 写操作、`review-fixes` 分支未动。
 - 分支与提交（本报告写完并提交后的实际值）：
 
-（提交后回填，见 §8 之后的补充提交）
+```text
+$ git branch --show-current
+spike/single-binary-plugin-host
+
+$ git log --oneline -3
+a726796 spike(pluginhost): 实测「一插件一二进制」合并的内存曲线与 panic 隔离
+45c27d1 Merge remote-tracking branch 'origin/main' into review-fixes      <-- 分叉基线
+6eb6988 docs(agents): 逐条核实四项生产缺陷的后果层，并更正一处不精确表述
+
+$ git rev-parse HEAD
+a726796ac743b2a43b377f324ad0f6d30ae8009e
+
+$ git diff --numstat 45c27d1            # 协调者指定的核对口径；下面这份是 spike 代码提交时的状态
+1089	0	.agents/docs/spike-single-binary-plugin-measure.md
+17	0	Cargo.lock
+1	0	Cargo.toml
+26	0	crates/nnb-spine-spike/Cargo.toml
+191	0	crates/nnb-spine-spike/src/client.rs
+100	0	crates/nnb-spine-spike/src/fakehost.rs
+340	0	crates/nnb-spine-spike/src/main.rs
+389	0	crates/nnb-spine-spike/src/plugin.rs
+196	0	crates/nnb-spine-spike/src/u3.rs
+
+$ git show --stat --oneline a726796 | tail -1
+ 9 files changed, 2328 insertions(+)
+```
+
+**`git diff --numstat 45c27d1` 里没有一条 `crates/nyanyabot/src/**`、没有一条
+`crates/nyanyabot-plugin-*/src/main.rs`、没有 `../nyanyabot-proto`（它是独立仓库，不在本 diff 范围内，
+单独在 §5.3 里核验）**——全部 9 个条目都是新增文件或 `Cargo.toml`/`Cargo.lock` 的插入行。
+
+- 分叉基线：`45c27d1` —— 即协调者指定的比对基线，也是 `review-fixes` 的当前提交，**本轮未移动该分支**。
+- spike 代码 + 报告主体：`a726796`（`9 files changed, 2328 insertions(+)`：6 个新文件 + 报告 +
+  `Cargo.toml`/`Cargo.lock` 合计 18 行）。
+- 其后只有一处**纯文档回填**提交（就是本段所在提交，无代码改动）。为避免"提交信息里写自己的哈希"这种
+  循环，此处不写死哈希；核对方式：`git rev-parse HEAD`，且
+  `git diff --numstat a726796..HEAD` 只应出现本文件。
+- 分支停在 `spike/single-binary-plugin-host`，未 push、未动 `review-fixes`、未对 GitHub 做任何写操作。
 
 ---
 
@@ -766,9 +803,26 @@ U3 PROCESS-ALIVE pid=85328 elapsed_ms=70 -- 进程未因任一 panic 退出
 U3 === end ===
 ```
 
+**怎么读这段（两处关键算术）**：
+
+1. **`host` 槽是 per-plugin 的，不是共享的。** 只给 `A` 挂宿主后：`after-attach-A=(0,0)` → `A` 处理一条消息 `(1,1)` → `B`、`C` 各处理一条之后**仍是 `(1,1)`**，说明它们的 `self.host` 仍是 `None`（`plugin_runtime.rs:191-194` 那个写入点没有跨插件串味）。随后给 `B` 也挂上，`B` 立刻产生自己的往返 → `(2,2)`。把全流程每条会走宿主的 `Handle` 数一遍（`A` 3 次、`B` 3 次，`C` 与三个锁插件始终未挂）应当得到 `(6,6)`，**实测 `7.fake-host.stats = OK (6, 6)`，逐项吻合**。
+2. **`plugin_id` 归因未被 panic 污染。** step 5 在 panic 之后重新 `Describe`，三个插件各自返回 `spike.A` / `spike.B` / `spike.C`，没有互相覆盖（`plugin_runtime.rs:94-97` 同样是 per-plugin 写入点）。
+
 ### 4.2 对照组：今天的一插件一进程（完整粘贴）
 
-同一份插件代码、同一个客户端（spike 的 `call` 子命令，每次调用新建进程 + 新建连接，客户端库与宿主同款 tonic），差别只是**每个插件各占一个进程**。判定"进程存活/能否继续服务"不依赖被测方自己的代码。
+同一份插件代码、同一个客户端（spike 的 `call` 子命令，每次调用新建进程 + 新建连接，客户端库与宿主同款 tonic），差别只是**每个插件各占一个进程**。
+
+**一处必须指出的原始输出瑕疵**：下面这段粘贴的第二行写着
+`client = /tmp/nnb-meas/grpc_cli.py (pure stdlib, independent of the spike)`，这行**是脚本里的陈旧文案，不是事实**。
+实际执行时脚本先尝试过上一轮留下的纯 stdlib 客户端，但它对 tonic 服务端**所有调用都超时**
+（`FAIL timeout: timed out`，包括未注入 panic 的 `Describe`），不可用，因此改成了 `nnb-spine-spike call`
+后重跑 —— 下面所有 `OK`/`FAIL` 行都来自重跑后的 tonic 客户端，只有那行表头没跟着改。
+本报告不重贴"美化后"的原始输出，而是保留原文并在此声明差异。
+
+这条也影响一个论断的措辞：因此"判定不依赖被测方自己的代码"这句**不成立**，
+应读作"判定使用与宿主同款的 tonic 客户端，且被测进程是独立 OS 进程"。
+对本节结论（进程是否存活、能否继续服务）没有影响：那两条是外部观测
+（`p.poll()` 与新建连接的 RPC 结果），不由客户端库决定。
 
 ```text
 === U3 control: one plugin per process (today's model) ===
@@ -1033,7 +1087,16 @@ fcd78403e76ae9b1bd18149e85529a66ca68095474b0841485567e01f7487446  crates/nnb-spi
 08768c4e490e262794a78b1787579d8c03bc3aeb6abd748288253e0485e8fef3  crates/nnb-spine-spike/Cargo.toml
 ```
 
-注：`source-sha.txt` 记录的是 U2 曲线采集完成后、追加 `call` 子命令与空参数修复**之前**的源码指纹；`binary-sha.txt` 是最终参与全部数据采集的二进制。为消除这个歧义，**全部 U2/归因/U3/对照组数据都在最后一次构建之后重跑过一遍**，本文采用的数字来自重跑后的日志。
+**provenance（三条，均为实测核对，其中第三条更正了本报告初稿的一句话）**：
+
+1. **`829618ce…` 这个二进制就是全部最终数据的采集者。** 采集顺序是：加 `call` 子命令 → 修空参数 panic → 补 usage 文本 → `cargo build`（7.50 s）→ 立刻记录这两个 sha → 再启动完整的 U2 曲线重跑。因此曲线、归因、U3、重复采样、对照组**全部**是用这份二进制跑的；第一遍曲线（§3.6 的"第一遍"，`25,616 / 7,824`）用的是加 `call` 之前的版本，只作为噪声参照，不进入任何结论。
+2. **源码指纹与仓库里提交的字节完全一致。** 上面 6 行 `source-sha` 在报告写完后又重取了一次，逐行相同（`client.rs 382e2570…`、`fakehost.rs 359448e9…`、`main.rs 30fe241a…`、`plugin.rs b0c8144c…`、`u3.rs fcd78403…`、`Cargo.toml 08768c4e…`）。
+3. **debug 二进制在这里不是位级可复现的，别拿二进制哈希当锚点。** 采集完成后仅 `touch` 源文件再 `cargo build`（源码未改一字），产物变成
+   `0de832345a53f04e250280b1cee8420eaf60f5aab4f5175ffb9c1935a5aa67b1`，与 `829618ce…` 不同。
+   原因是 debug 构建会嵌入增量编译会话目录等非内容相关元数据。
+   ⇒ 复现时应以**源码哈希 + 提交哈希**为准；本报告以源码哈希为准（上一条已核对一致）。
+
+（初稿这里写过一句"`source-sha.txt` 记录的是追加 `call` 子命令之前的源码指纹"。那是我当时没核对就写下的推断，**与实测相反** —— 重取哈希后证明记录的就是采集时那份源码。更正记录保留在此，不静默改掉。）
 
 ---
 
@@ -1043,7 +1106,8 @@ fcd78403e76ae9b1bd18149e85529a66ca68095474b0841485567e01f7487446  crates/nnb-spi
 1. U2 曲线：单进程共 runtime 的边际成本 30 KB/插件（空载）、656 KB/插件（负载）；
    多进程 2,329 / 5,237 KB/插件。斜率差 1–2 个数量级，两条线都线性。
 2. U2 节省额（5 插件全开，footprint 口径）：负载 26.5 MB -> 8.2 MB，省 18.3 MB（69%）；
-   保守稳态口径 21.5 MB -> 5.9 MB，省 15.4 MB（72%）。上一轮「天花板 8.8 MB」偏低一倍，
+   保守稳态口径（负载后 >=8s）21.5 MB -> 5.9 MB，省 15.1-15.6 MB（约 72%）。
+   上一轮「天花板 8.8 MB」偏低一倍，
    因其负载基线未做 AttachHost。合并的内存收益是真实且显著的。
 3. 但绝对量在 48 GB 机器上是 0.03% 量级，且收益的 31.8% 是纯浪费：把 handle() 里的
    regex::Regex::new 换成 LazyLock，每个插件进程白省 1,894 KB（5 插件 9.2 MB），
