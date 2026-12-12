@@ -189,62 +189,109 @@ impl PluginHost {
         trace_type: &str,
         data: Value,
     ) {
-        self.traces.write().unwrap().insert(
-            trace_id.to_string(),
-            TraceRecord {
-                trace_id: trace_id.to_string(),
-                plugin_id: plugin_id.to_string(),
-                listener_id: listener_id.to_string(),
-                trace_type: trace_type.to_string(),
-                data,
-                start: chrono::Utc::now(),
-            },
-        );
+        // 记录先在锁**外**构造好：取锁之后的临界区里只剩 `insert` 一句，
+        // 不再夹着 `Utc::now()` 之类的系统调用，panic 无从发生。
+        let record = TraceRecord {
+            trace_id: trace_id.to_string(),
+            plugin_id: plugin_id.to_string(),
+            listener_id: listener_id.to_string(),
+            trace_type: trace_type.to_string(),
+            data,
+            start: chrono::Utc::now(),
+        };
+        // 中毒恢复（D-2）：`traces` 是互不相关的 `trace_id -> TraceRecord` 映射，
+        // 单条记录半更新不会污染其它记录，所以对这把锁而言
+        // **丢一次追踪远好于永久停摆**。
+        let mut traces = match self.traces.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                warn!(
+                    target: "pluginhost",
+                    "traces 写锁已中毒（此前有 panic 发生在持锁期间），本次恢复使用"
+                );
+                poisoned.into_inner()
+            }
+        };
+        traces.insert(trace_id.to_string(), record);
     }
 
     pub fn end_trace(&self, trace_id: &str, success: bool, error_message: impl Into<String>) {
         let error_message = error_message.into();
-        if let Some(record) = self.traces.write().unwrap().remove(trace_id)
-            && let Some(rec) = self.trigger_recorder.read().unwrap().clone()
-        {
-            let duration_ms = (chrono::Utc::now() - record.start).num_milliseconds();
-            let mut data = record.data.clone();
-            if let Some(obj) = data.as_object_mut() {
-                obj.insert("success".into(), serde_json::Value::Bool(success));
-                if !error_message.is_empty() {
-                    obj.insert(
-                        "error_message".into(),
-                        serde_json::Value::String(error_message.clone()),
-                    );
-                }
+        // 临界区收紧（D-2 的第一处修法）：写守卫**只**在 `remove()` 期间存在，取到值
+        // 立刻释放。原先写成 `if let Some(record) = self.traces.write().unwrap()
+        // .remove(trace_id) && let Some(rec) = ..`，edition 2024 下 let-chain 的
+        // scrutinee 临时量活到整条语句结束，那把写守卫于是横跨下面的数据整形与
+        // `tokio::spawn` —— 任一处 panic 都会把 `traces` 永久毒化，此后每一次
+        // begin/end 都在 `.unwrap()` 上恐慌；而它们住在 dispatch/cron 任务内部，
+        // tokio 在任务边界吞掉 panic，`handle()` 的 panic 也不会让插件进程退出，
+        // 结果就是全部插件的触发追踪永久静默且零外部信号。
+        // `remove` 仍在判断之前无条件执行，所以未知 id / 无 recorder 的既有语义不变。
+        let record = match self.traces.write() {
+            Ok(mut guard) => guard.remove(trace_id),
+            Err(poisoned) => {
+                warn!(
+                    target: "pluginhost",
+                    "traces 写锁已中毒（此前有 panic 发生在持锁期间），本次恢复使用"
+                );
+                poisoned.into_inner().remove(trace_id)
             }
-            let self_id = json_i64(&data, "self_id");
-            let user_id = json_i64(&data, "user_id");
-            let group_id = json_i64(&data, "group_id");
-            let error = error_message;
-            // Prefer explicit message_id; fall back to seq/message_seq (Go parseIntOrZero(real_seq)).
-            let (message_id, message_seq) = resolve_message_fields(&data);
-            let triggered_at = record.start;
-            tokio::spawn(async move {
-                rec.record_async(crate::triggerlog::TriggerRecord {
-                    trace_id: record.trace_id,
-                    plugin_id: record.plugin_id,
-                    listener_id: record.listener_id,
-                    listener_type: record.trace_type,
-                    self_id,
-                    user_id,
-                    group_id,
-                    message_id,
-                    message_seq,
-                    success,
-                    error_message: error,
-                    duration_ms,
-                    trigger_data: data,
-                    triggered_at,
-                })
-                .await;
-            });
+        };
+        let Some(record) = record else {
+            return;
+        };
+        // `trigger_recorder` 同理：读守卫只用来取一次 `clone()`，随即释放。
+        let recorder = match self.trigger_recorder.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => {
+                warn!(
+                    target: "pluginhost",
+                    "trigger_recorder 读锁已中毒（此前有 panic 发生在持锁期间），本次恢复使用"
+                );
+                poisoned.into_inner().clone()
+            }
+        };
+        let Some(rec) = recorder else {
+            return;
+        };
+
+        // —— 以下全部在锁外执行 ——
+        let duration_ms = (chrono::Utc::now() - record.start).num_milliseconds();
+        let mut data = record.data.clone();
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("success".into(), serde_json::Value::Bool(success));
+            if !error_message.is_empty() {
+                obj.insert(
+                    "error_message".into(),
+                    serde_json::Value::String(error_message.clone()),
+                );
+            }
         }
+        let self_id = json_i64(&data, "self_id");
+        let user_id = json_i64(&data, "user_id");
+        let group_id = json_i64(&data, "group_id");
+        let error = error_message;
+        // Prefer explicit message_id; fall back to seq/message_seq (Go parseIntOrZero(real_seq)).
+        let (message_id, message_seq) = resolve_message_fields(&data);
+        let triggered_at = record.start;
+        tokio::spawn(async move {
+            rec.record_async(crate::triggerlog::TriggerRecord {
+                trace_id: record.trace_id,
+                plugin_id: record.plugin_id,
+                listener_id: record.listener_id,
+                listener_type: record.trace_type,
+                self_id,
+                user_id,
+                group_id,
+                message_id,
+                message_seq,
+                success,
+                error_message: error,
+                duration_ms,
+                trigger_data: data,
+                triggered_at,
+            })
+            .await;
+        });
     }
 
     pub async fn load_dir(self: &Arc<Self>, dir: impl AsRef<Path>) -> Result<()> {
@@ -1901,20 +1948,24 @@ mod tests_gaps {
 }
 
 // ===========================================================================
-// 第九轮铺量：`begin_trace`（L184-203）/ `end_trace`（L205-248）的配对语义。
+// 第九轮铺量：`begin_trace` / `end_trace` 的配对语义。
 //
-// 为什么这块必须有人钉：`traces` 全仓只有 4 处用法 —— L62 声明、L124 初始化、
-// L192 insert、L207 remove。**没有 TTL、没有容量上限、没有清扫任务、没有任何
-// 其它读者**。生产侧 6 个调用点（dispatch/mod.rs:125/158/263/323、
+// 为什么这块必须有人钉：`traces` 全仓只有 4 处用法 —— `PluginHost` 的字段声明、
+// `new()` 里的初始化、`begin_trace` 的 insert、`end_trace` 的 remove。**没有 TTL、
+// 没有容量上限、没有清扫任务、没有任何其它读者**（D-2 修复没有改变这个事实，只是把
+// 后两处各自的临界区收紧到一条语句，并把 `.unwrap()` 换成中毒恢复分支）。
+// 生产侧 6 个调用点（dispatch/mod.rs:125/158/263/323、
 // cron/mod.rs:142/180）此前在 `crates/nyanyabot/tests/`（41 个 `.rs`）里零引用。
 //
 // 可观察面（决定了下面为什么只断言 `traces`，不去断言「日志有没有落库」）：
-// `end_trace` 落库靠 `tokio::spawn(rec.record_async(..))`（L228-246），而
+// `end_trace` 落库靠 `tokio::spawn(rec.record_async(..))`，而
 // `Recorder` 只有在 `start_async()` 连上 Postgres 后才建 `tx`
 // （triggerlog/mod.rs:164-166）；没有库时 `if let Some(tx)` 不成立（:229），
-// 记录就地丢弃，而计数器 `Recorder::total` 是私有字段、跨模块读不到。
-// ⇒「记录有没有写」在单元层面不可观察（见报告的结构缺陷一节）；能确定性观察的
-// 只有 `traces` 这张表的增删，以及 `tokio::spawn` 这一句的存在性。
+// 记录就地丢弃，而计数器 `Recorder::total` 是私有字段、跨模块读不到，
+// `Recorder::stats()` 又只查 Postgres（无库时恒返回 default）。
+// ⇒「记录有没有写、字段填得对不对」在单元层面不可观察（见报告的结构缺陷一节）；
+// 能确定性观察的只有 `traces` 这张表的增删、`tokio::spawn` 这一句的存在性，
+// 以及这把锁**是否还能继续被使用**（D-2 那组测试的全部判据）。
 // ===========================================================================
 #[cfg(test)]
 mod tests_trace {
@@ -1961,9 +2012,25 @@ mod tests_trace {
         host.traces.read().is_err()
     }
 
+    /// `live()` 的中毒容忍版：`read().unwrap()` 在中毒后必然恐慌（std 的中毒标志
+    /// 只能由 `clear_poison()` 清除，而修复方案**故意不**清除它 —— 见下面
+    /// `end_trace_recovers_after_the_traces_lock_is_poisoned` 的第 ④ 段），
+    /// 所以"已经中毒"的那些场景必须用这个读法观察 `traces`。
+    /// 它镜像的正是生产代码的恢复分支：`PoisonError::into_inner()`。
+    fn live_ignoring_poison(host: &PluginHost) -> Vec<String> {
+        let guard = host
+            .traces
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut v: Vec<String> = guard.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
     // --- begin_trace -------------------------------------------------------
     // 故障形状：这里写错的字段会原样变成 plugin_trigger_logs 的列
-    // （L230-233 直接把 record.* 填进 TriggerRecord），用户在 WebUI 触发日志里
+    // （`end_trace` spawn 出去的 future 直接把 record.* 填进 TriggerRecord），
+    // 用户在 WebUI 触发日志里
     // 看到「A 插件的失败记在 B 插件头上」。
 
     #[tokio::test(start_paused = true)]
@@ -1992,7 +2059,7 @@ mod tests_trace {
         assert_eq!(staged.listener_id, "listener.7");
         assert_eq!(staged.trace_type, "command");
         assert_eq!(staged.data, json!({"user_id": 42}));
-        // `start` 决定 duration_ms（L210）与 triggered_at（L227）。它若退化成
+        // `start` 决定 `end_trace` 里的 duration_ms 与 triggered_at。它若退化成
         // Unix epoch，日志页会出现「耗时五十六年」的行；若改成取 end 时刻，
         // 耗时恒为 0。chrono 不受 tokio 虚拟时钟控制（已实测），所以只能取
         // 区间断言 —— 这是量具的边界，不是偷懒。
@@ -2006,7 +2073,7 @@ mod tests_trace {
 
     #[tokio::test(start_paused = true)]
     async fn begin_trace_with_a_reused_id_silently_replaces_the_staged_trace() {
-        // 表征测试（characterization）：L192 是 `insert`，同 id 二次 begin = 覆盖。
+        // 表征测试（characterization）：`begin_trace` 用的是 `insert`，同 id 二次 begin = 覆盖。
         // 第一条 trace 从此不可能被 end（它的 key 已经代表了第二条），日志里
         // 也不会有它任何一行；更糟的是它的 plugin_id 被第二条顶替 ——
         // 如果调用方复用了 trace_id，A 插件的失败会记成 B 插件的失败。
@@ -2056,14 +2123,15 @@ mod tests_trace {
     }
 
     // --- end_trace：回收路径 ------------------------------------------------
-    // 故障形状：这条链是 `remove(trace_id)`（L207，写在 if let 的**条件位**上，
-    // 所以先摘条目再判 recorder）&& `let Some(rec)`（L208）。
+    // 故障形状：回收靠 `remove(trace_id)` 先行，然后才判 recorder（D-2 修复后是
+    // 两次 early-return；修复前是一条 let-chain，`remove` 写在**条件位**上，
+    // 所以"先摘条目再判 recorder"这一点前后一致）。
     // 摘多了 = 日志丢行；摘少了 = traces 永久滞留。
 
     #[tokio::test(start_paused = true)]
     async fn end_trace_drains_the_entry_even_with_no_recorder_configured() {
-        // 证伪「recorder 为 None 会让 trace 滞留」这个猜测：`remove` 在条件位上，
-        // 先执行，所以条目照样被摘走。代价是整条触发被静默丢弃且无 warn!/error!。
+        // 证伪「recorder 为 None 会让 trace 滞留」这个猜测：`remove` 先执行，
+        // 所以条目照样被摘走。代价是整条触发被静默丢弃且无 warn!/error!。
         // 生产可达性已核：`set_trigger_recorder` 只在 app.rs:196 调一次，紧跟
         // `PluginHost::new`（:193）之后、Dispatcher 构造（:211）之前，所以 None
         // 只存在于启动瞬间的窗口内，不是用户可见故障 —— 见报告 §5。
@@ -2080,7 +2148,7 @@ mod tests_trace {
     async fn second_end_trace_for_the_same_id_is_a_no_op() {
         // 重复 end 的真实危害是**重复落行**：若哪天把 remove 换成 get，
         // 同一个 trace_id 会在日志页出现两行（其中一行还是相反的 success 结论）。
-        // remove 返回 None ⇒ 整条 let chain 短路 ⇒ 第二次什么都不做。
+        // remove 返回 None ⇒ 函数直接 return ⇒ 第二次什么都不做。
         let f = fixture().await;
         f.host.begin_trace("t", "p", "l", "event", json!({}));
         f.host.end_trace("t", true, "");
@@ -2224,19 +2292,24 @@ mod tests_trace {
     // --- spawn 的存在性：用「runtime 外调用」当确定性探针 ---------------------
 
     #[test]
-    fn end_trace_holds_the_traces_lock_across_the_spawn_and_poisons_it_when_that_panics() {
-        // `end_trace` 是同步签名，但落库走 `tokio::spawn`（L228）⇒ 隐含 runtime 依赖。
-        // 在 runtime 外调它，那次 panic 是一个确定性探针。我原本假设
-        // 「edition 2024 的 if-let 临时量在进块前就释放」，**实测把我推翻了**：
-        // let-chain 的 scrutinee 临时量活到整条语句结束，所以那把
-        // `traces.write()` 守卫在 L228 panic 时**仍然持有** ⇒ RwLock 中毒。
+    fn end_trace_does_not_poison_the_traces_lock_when_the_spawn_panics() {
+        // ── 历史形状（D-2 的原始证据，改动前这条断言的是"坏"）─────────────────
+        // 这条测试原本叫 `end_trace_holds_the_traces_lock_across_the_spawn_and_
+        // poisons_it_when_that_panics`，它锁的是**缺陷本身**：`end_trace` 是同步签名，
+        // 但落库走 `tokio::spawn` ⇒ 隐含 runtime 依赖，在 runtime 外调它就是一次
+        // 确定性 panic。当时 `traces.write()` 的守卫因为 edition 2024 的 let-chain
+        // scrutinee 临时量作用域延长到整条 if-let 语句结束，panic 时**仍然持有**
+        // ⇒ `RwLock` 中毒，且 `crates/` 下 93 个 `.rs` 里 `clear_poison` 出现 0 次、
+        // 非测试代码里 14 处 `into_inner` 逐条核对全是 gRPC `Request`/`Response` 解包、
+        // **没有一处**是 `PoisonError::into_inner` ⇒ 一旦中毒只能重启进程。
+        // 那两条断言（"必须中毒"、"此后每一次 begin_trace 都必须恐慌"）在修复后
+        // 会反向失败，这是**预期结果**，不是回归。
         //
-        // 这条测试因此不再是"锁没坏"的证明，而是本文件里最硬的一条缺陷证据（D-2）：
-        // 中毒不可恢复 —— `crates/` 下 93 个 `.rs` 里 `clear_poison` 出现 **0** 次
-        // （唯一的文本命中就是本行注释自己），`into_inner` 非测试代码里 14 处，
-        // 逐条核对全是 gRPC `Request`/`Response` 解包，**没有一处**是
-        // `PoisonError::into_inner`。所以一旦中毒，就只能重启进程。
-        // 下面第 ③ 段就是这个"只能重启"的实证。
+        // ── 现在锁的是恢复语义 ─────────────────────────────────────────────
+        // ① 临界区收紧后，spawn panic 时写守卫**已经释放** ⇒ 不再中毒；
+        // ② 因此中毒之后的全线停摆也不再可能发生：下一次 begin_trace 照常工作。
+        // 「runtime 外调用」这个探针继续留着 —— 它同时还是"recorder 分支确实走到了
+        // spawn"的证据（`outcome.is_err()`），与锁是否中毒无关。
         let rt = tokio::runtime::Runtime::new().unwrap();
         let f = rt.block_on(fixture());
         f.host.set_trigger_recorder(TriggerRecorder::new(
@@ -2256,47 +2329,43 @@ mod tests_trace {
         );
         drop(outcome);
 
-        // ① 定位 panic 发生在哪里 —— 用中毒状态，不用 panic 文本。
-        //   （实测：tokio 这次抛的载荷既 downcast 不成 `String` 也成不了 `&str`，
-        //     std 的 `Debug for dyn Any` 只肯回 `Any { .. }`，所以字符串断言在这台
-        //     机器上根本不可用；顺带说，这也意味着宿主想把它转述成一行可读日志做不到。）
-        // 中毒 ⇔ panic 时写锁仍被持有 ⇔ panic 落在 L209-247 那个块里（含 L228 的
-        // spawn），而**不可能**在 L207 之前。这把「recorder 分支确实走到了 spawn」
-        // 钉死，且完全不依赖消息文本。
+        // ① 定位 panic 发生在哪里 —— 现在用"没有中毒"当判据。
+        //   守卫只在 `remove()` 期间持有，所以 panic 落在锁外 ⇔ 锁不中毒。
+        //   这同时把「spawn 仍在 recorder 分支里」钉住：panic 确实发生了
+        //   （上面 is_err），却没碰到任何锁。
         assert!(
-            traces_poisoned(&f.host),
-            "the write guard must still be held at the panic point"
+            !traces_poisoned(&f.host),
+            "the write guard must already be released at the panic point; \
+             a panic outside the critical section may never poison `traces`"
         );
-        // ② 条目在 spawn **之前**就被摘走：把中毒当数据取出来看，而不是假装能 unwrap。
-        let drained = f
-            .host
-            .traces
-            .read()
-            .expect_err("poisoned, see assertion above")
-            .into_inner();
+        // ② 条目在 spawn **之前**就被摘走：语义与历史形状一致（这条没变），
+        //   但现在可以直接 unwrap —— 能 unwrap 本身就是"锁没坏"的证据。
         assert!(
-            drained.is_empty(),
-            "remove(L207) must run before the spawn, otherwise the entry would both leak and be unreachable"
+            f.host.traces.read().unwrap().is_empty(),
+            "remove must run before the spawn, otherwise the entry would both leak \
+             and be unreachable"
         );
-        drop(drained);
 
-        // ③ 爆炸半径：中毒没有任何恢复手段，于是此后**每一次** begin_trace 都会
-        // `write().unwrap()` 恐慌。而它在生产里住在 dispatch 任务内部
-        // （dispatch/mod.rs:125/263），tokio 在任务边界把 panic 吞掉 ⇒
-        // **插件从此静默不再收到任何事件/命令**，宿主进程照常活着、健康检查照常绿。
-        // 这条断言锁的是"单个 panic 会被放大成永久全线失效"这个形状。
-        let poisoned = rt.block_on(async {
+        // ③ 爆炸半径归零：历史上这里断言"下一次 begin_trace 必然恐慌"（永久全线静默，
+        //   且 tokio 在任务边界吞掉 panic ⇒ 宿主健康检查照常绿）。修复后必须**不恐慌**。
+        let outcome = rt.block_on(async {
             let h = Arc::clone(&f.host);
             let task = tokio::spawn(async move {
                 h.begin_trace("next", "plugin.a", "l", "event", json!({}));
             });
             task.await
-                .expect_err("a poisoned traces lock must break every later begin_trace")
         });
-        assert!(
-            poisoned.is_panic(),
-            "expected the next begin_trace to panic on the poisoned lock, got {poisoned}"
+        outcome.expect(
+            "a spawn panic must never break later begin_trace calls: tracing may lose \
+             one record, but it may not go permanently silent for every plugin",
         );
+        assert_eq!(live(&f.host), vec!["next".to_string()]);
+
+        // ④ 收尾也仍然可用（中毒被挡住之后，后续 end_trace 走的是普通路径）。
+        rt.block_on(async {
+            f.host.end_trace("next", true, "");
+        });
+        assert!(f.host.traces.read().unwrap().is_empty());
         drop(f);
         drop(rt);
     }
@@ -2321,43 +2390,182 @@ mod tests_trace {
         let outcome = catch_unwind(AssertUnwindSafe(move || {
             host.end_trace("lost", true, "");
         }));
+        // 「spawn 确实执行过」的判据就是这次 panic 本身：在没有 runtime 的线程里，
+        // `enabled=false` 挡不住 `tokio::spawn`（判定在 record_async 内部），所以
+        // 走到 spawn ⇒ 必 panic。历史上这里还用"锁是否中毒"当第二重定位证据，
+        // 修复后中毒已不可能发生，于是那条断言改成锁健康的正证（见上一条的理由）。
         assert!(
             outcome.is_err(),
             "a configured recorder is spawned for, regardless of `enabled`"
         );
         drop(outcome);
-        // 中毒 = panic 落在持锁块内（即 L228 的 spawn），而不在它之前 ——
-        // 也就是说 `enabled=false` 的判定**没有**挡住 spawn，它藏在被 spawn 的
-        // future 里面（triggerlog/mod.rs:225）。用中毒而不是文本做判据，理由同上一条。
         assert!(
-            traces_poisoned(&f.host),
-            "the panic must come from inside the recorder branch, not before it"
+            !traces_poisoned(&f.host),
+            "the panic comes from the spawn, which now runs outside the lock, \
+             so `traces` must stay usable"
         );
+        assert!(f.host.traces.read().unwrap().is_empty());
         drop(f);
         drop(rt);
     }
 
     #[test]
     fn end_trace_without_a_recorder_needs_no_runtime_at_all() {
-        // 与上一条构成一对：recorder=None 时 `&& let Some(rec)`（L208）短路，
-        // 根本走不到 spawn，所以在 runtime 外调用完全安全。
-        // 两条合起来才把「spawn 只在 recorder 存在时发生」钉死 ——
-        // 单独任一条都挡不住有人把 spawn 提到 L207 之前。
+        // 与上面两条构成一组：recorder=None 时那个 `let Some(rec) = .. else { return }`
+        // 短路，根本走不到 spawn，所以在 runtime 外调用完全安全。
+        // 注意判据的变化：修复前三条靠「中毒 / 不中毒」区分，修复后三条**都不中毒**，
+        // 那个判据失去区分力了 —— 所以这里的正判据换成「不 panic」，
+        // 与前两条的 `outcome.is_err()` 一一对应：有 recorder ⇒ 必 panic，
+        // 没 recorder ⇒ 绝不 panic。单独任一条都挡不住有人把 spawn 提到
+        // recorder 判断之前。
         let rt = tokio::runtime::Runtime::new().unwrap();
         let f = rt.block_on(fixture());
         f.host.begin_trace("x", "plugin.a", "l", "event", json!({}));
-        f.host.end_trace("x", true, "");
-        // 对照组：没有 recorder 就没有 spawn，因此既没恐慌也没中毒。
-        // 前两条（有 recorder）中毒、这条不中毒 —— 三者合起来才把
-        // 「spawn 只在 recorder 存在时发生」钉死：单独任一条都挡不住
-        // 有人把 spawn 提到 L207 的判断之前。
+        let host = Arc::clone(&f.host);
+        let outcome = catch_unwind(AssertUnwindSafe(move || {
+            host.end_trace("x", true, "");
+        }));
+        assert!(
+            outcome.is_ok(),
+            "a missing recorder must not reach the spawn at all, so calling \
+             end_trace outside a runtime must be safe"
+        );
+        drop(outcome);
         assert!(
             !traces_poisoned(&f.host),
-            "a missing recorder must not reach the spawn at all"
+            "the lock must stay usable either way"
         );
         assert!(f.host.traces.read().unwrap().is_empty());
         drop(f);
         drop(rt);
+    }
+
+    // --- 中毒恢复（D-2）-----------------------------------------------------
+    // 这条链原本的故障形状：`end_trace` 在条件位上取 `traces.write()` 守卫，
+    // edition 2024 的 let-chain scrutinee 临时量作用域延长到**整条 if-let 块尾**，
+    // 于是块内的数据整形与 `tokio::spawn` 全在持锁期间执行；
+    // 任一处 panic ⇒ 守卫在 unwind 中被丢弃 ⇒ `std::sync::RwLock` **永久毒化**。
+    // 此后每一次 `begin_trace` / `end_trace` 都在 `.unwrap()` 上恐慌，而这两个函数
+    // 住在 dispatch（dispatch/mod.rs:125/158/263/323）与 cron（cron/mod.rs:142/180）
+    // 任务内部，tokio 在任务边界把 panic 吞掉，spike 也已实测 `handle()` 的 panic
+    // 不会让插件进程退出 ⇒ **所有插件的触发追踪永久静默，且零外部可观测信号**。
+    //
+    // 与上面那组「用 runtime 外调用作探针」不同，这组测试**直接制造中毒**：
+    // 专用线程里持有写锁后 panic，unwind 即毒化。探针与故障之间不再隔着一层
+    // 间接推理，所以它才是这条缺陷的正证。
+
+    #[tokio::test(start_paused = true)]
+    async fn end_trace_recovers_after_the_traces_lock_is_poisoned() {
+        let f = fixture().await;
+        // 毒化**之前**先留一条在册 trace：恢复必须能让它照常收尾，
+        // 否则"恢复"只是把表锁死在中毒那一刻的状态上。
+        f.host
+            .begin_trace("before", "plugin.a", "l", "event", json!({}));
+
+        // 专用线程持锁 panic；unwind 丢弃写守卫 ⇒ 中毒。这是 `RwLock` 中毒的
+        // 唯一确定性成因，不需要依赖任何被测代码参与。
+        let poisoner_host = Arc::clone(&f.host);
+        let poisoner = std::thread::spawn(move || {
+            let _guard = poisoner_host.traces.write().unwrap();
+            panic!("simulated panic while holding the traces write lock");
+        });
+        // panic 的线程 join 返回 Err，这是预期结果，必须忽略而不是 unwrap。
+        assert!(
+            poisoner.join().is_err(),
+            "the poisoning thread must have panicked"
+        );
+
+        // ① 前置确认：锁**确实**处于中毒状态。少了这一步，下面所有断言都可能
+        //    只是在一个从未中毒的锁上白跑一遍（"因为错误的原因"通过）。
+        assert!(
+            traces_poisoned(&f.host),
+            "poisoning precondition failed — this test would prove nothing"
+        );
+        assert_eq!(
+            live_ignoring_poison(&f.host),
+            vec!["before".to_string()],
+            "the pre-poison entry must still be on the books"
+        );
+
+        // ② `begin_trace` 不再恐慌，并且**真的写进了表**（不是"没恐慌也没写"）。
+        f.host
+            .begin_trace("after", "plugin.b", "l", "command", json!({}));
+        assert_eq!(
+            live_ignoring_poison(&f.host),
+            vec!["after".to_string(), "before".to_string()]
+        );
+
+        // ③ 收尾语义：在中毒过的锁上 `end_trace` 仍能把这条 trace 摘走。
+        f.host.end_trace("after", false, "boom");
+        assert_eq!(
+            live_ignoring_poison(&f.host),
+            vec!["before".to_string()],
+            "end_trace must still reclaim the entry on a previously poisoned lock"
+        );
+
+        // ④ 永久性：连做两轮才叫"降级为丢一次追踪"，而不是"碰巧恢复了第一次"。
+        f.host.end_trace("before", true, "");
+        assert!(
+            live_ignoring_poison(&f.host).is_empty(),
+            "the pre-poison entry must be reclaimable too, got {:?}",
+            live_ignoring_poison(&f.host)
+        );
+        for i in 0..2 {
+            let id = format!("post-{i}");
+            f.host.begin_trace(&id, "plugin.c", "l", "event", json!({}));
+            assert_eq!(live_ignoring_poison(&f.host), vec![id.clone()]);
+            f.host.end_trace(&id, true, "");
+            assert!(live_ignoring_poison(&f.host).is_empty());
+        }
+
+        // ⑤ 恢复是**逐次**的而不是自愈的：修复用 `PoisonError::into_inner()`
+        //    而不是 `clear_poison()`，所以中毒标志仍在，每一次访问都走恢复分支。
+        //    保留这个标志是刻意的：未来若有别的读者（含本文件的 `live()`）撞上它，
+        //    仍然能"看见"这里曾经坏过，而不是被静悄悄抹平。
+        assert!(
+            traces_poisoned(&f.host),
+            "the poison flag is deliberately left set; every access goes through \
+             the recovery branch, which is what bounds the damage to one lost trace"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn end_trace_drains_the_recorder_path_and_leaves_the_lock_healthy() {
+        // 失败收尾的正证：装上 recorder（即 `tokio::spawn` 那一支真的会走到）、
+        // 以 success=false + 非空 error_message 收尾，条目必须被摘走，
+        // 且这一整次调用不得把锁弄成中毒 —— 数据整形与 spawn 现在都在锁外。
+        let f = fixture().await;
+        f.host.set_trigger_recorder(TriggerRecorder::new(
+            &crate::config::TriggerLogConfig::default(),
+        ));
+        f.host.begin_trace(
+            "fail-1",
+            "plugin.a",
+            "listener.7",
+            "command",
+            json!({"self_id": 1, "user_id": 42, "message_id": 99}),
+        );
+
+        f.host.end_trace("fail-1", false, "boom");
+        // 让被 spawn 的 future 真的跑一次（current_thread + paused 下 spawn 只排队）。
+        tokio::task::yield_now().await;
+
+        assert!(
+            f.host.traces.read().unwrap().is_empty(),
+            "the entry must be reclaimed even on the failure path, got {:?}",
+            live(&f.host)
+        );
+        assert!(
+            !traces_poisoned(&f.host),
+            "a normal end_trace must never leave traces poisoned"
+        );
+        // 为什么到此为止：`success` / `error_message` 落在 spawned future 构造的
+        // `TriggerRecord` 里，而那条记录的唯一去处是 `Recorder::record_async`
+        // （triggerlog/mod.rs:224-232）—— 它先把记录投给 `tx`（私有字段，跨模块
+        // 无法安装），再靠 `total: AtomicI64`（同为私有字段）计数；`Recorder::stats()`
+        // 只查 Postgres，无库时恒返回 default。⇒ 单元层面**没有任何 pub 读面**能看到
+        // 这两个字段。这里能确定性断言的最大面就是"条目被摘走 + 锁健康 + 走到 spawn
+        // 而不炸"，字段级契约由 triggerlog 自己的测试与集成层覆盖（见报告）。
     }
 
     // --- instance_ids_for 的 seen 去重（上一轮点名「恰好没构造重复键」）------

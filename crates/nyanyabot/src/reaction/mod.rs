@@ -965,3 +965,248 @@ mod tests {
         assert_eq!(got.start_emoji_id, " 100 ");
     }
 }
+
+/// 第十三轮定点补测：`finish_reactions` 里三条从未被走到的跳过分支。
+///
+/// 既有 `mod tests` 的夹具把所有 `end_enabled` 硬编码成 `true`、把所有 emoji 都配成
+/// 非空白值，因此「用户关掉结束表情开关」「emoji 是空白串」「trace_id 是孤儿」这三条
+/// 守卫的 false 分支一次都没执行过。本模块自带夹具（`mod tests` 的私有项在兄弟模块
+/// 不可见），只补这三条，每个用例都带一组控制用例以证明断言不是空跑。
+#[cfg(test)]
+mod finish_guard_tests {
+    use super::*;
+    use crate::onebot::ob11::ApiResponse;
+    use serde_json::json;
+
+    /// 出站调用记录器。锁内只 push，绝不持锁回调生产函数（自死锁陷阱）。
+    #[derive(Default)]
+    struct Spy {
+        calls: Mutex<Vec<(String, Value, i64, String)>>,
+    }
+
+    impl Spy {
+        fn seen(&self) -> Vec<(String, Value, i64, String)> {
+            self.calls.lock().expect("calls").clone()
+        }
+
+        fn emoji_ids(&self) -> Vec<Value> {
+            self.seen()
+                .into_iter()
+                .map(|c| c.1["emoji_id"].clone())
+                .collect()
+        }
+
+        fn count(&self) -> usize {
+            self.seen().len()
+        }
+    }
+
+    /// 一律返回 retcode=0/status=ok：本模块只关心「有没有发、发的是什么」，
+    /// 发送失败的分支已由既有 `tests::finish_survives_a_failing_end_send` 覆盖。
+    fn spy_call(spy: Arc<Spy>) -> CallOneBotFn {
+        Arc::new(move |action, params, self_id, trace_id| {
+            let spy = Arc::clone(&spy);
+            Box::pin(async move {
+                spy.calls
+                    .lock()
+                    .expect("calls")
+                    .push((action, params, self_id, trace_id));
+                Ok(ApiResponse {
+                    status: "ok".into(),
+                    retcode: 0,
+                    ..Default::default()
+                })
+            })
+        })
+    }
+
+    fn reaction_ctx() -> CommandReactionContext {
+        CommandReactionContext {
+            plugin_id: "p".into(),
+            listener_id: "cmd".into(),
+            self_id: 7,
+            message_id: json!(1),
+            effective: false,
+            start_sent: false,
+        }
+    }
+
+    /// master switch 与 start switch 固定打开，只让被测的那一个守卫变化。
+    /// 返回的 TempDir 必须被调用方持有。
+    fn store_with(
+        end_enabled: bool,
+        start_emoji: &str,
+        end_emoji: &str,
+    ) -> (Arc<Store>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::new(dir.path()).expect("store");
+        store
+            .update(|cfg| {
+                cfg.plugin_controls
+                    .entry("p".to_string())
+                    .or_default()
+                    .command_reactions
+                    .insert(
+                        "cmd".to_string(),
+                        CommandReactionConfig {
+                            enabled: true,
+                            start_enabled: true,
+                            end_enabled,
+                            start_emoji_id: start_emoji.to_string(),
+                            end_emoji_id: end_emoji.to_string(),
+                        },
+                    );
+            })
+            .expect("写入配置");
+        (store, dir)
+    }
+
+    #[tokio::test]
+    async fn finish_skips_end_emoji_when_the_end_switch_is_off() {
+        // 探针：用户关掉了结束表情开关。handled=true 只允许补发 start，
+        // 绝不能再点亮 end——否则用户明确关闭的表情常驻在消息上。
+        let (store, _dir) = store_with(false, "100", "200");
+        let spy = Arc::new(Spy::default());
+        let call = spy_call(Arc::clone(&spy));
+        let t = CommandReactionTracker::new();
+        t.begin("t1", reaction_ctx());
+
+        finish_reactions(&call, &store, &t, "t1", true).await;
+
+        assert_eq!(
+            spy.emoji_ids(),
+            vec![json!("100")],
+            "end_enabled=false 时 finish 只能补发 start，不得发出 end 表情"
+        );
+
+        // 控制组：同一套夹具只把开关打开，end 必须点亮，证明上一条不是空跑。
+        let (store_on, _dir_on) = store_with(true, "100", "200");
+        let spy_on = Arc::new(Spy::default());
+        let call_on = spy_call(Arc::clone(&spy_on));
+        let t_on = CommandReactionTracker::new();
+        t_on.begin("t1", reaction_ctx());
+
+        finish_reactions(&call_on, &store_on, &t_on, "t1", true).await;
+
+        assert_eq!(
+            spy_on.emoji_ids(),
+            vec![json!("100"), json!("200")],
+            "控制组：end_enabled=true 时必须 start → end 两次"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_skips_end_emoji_when_the_end_emoji_id_is_blank() {
+        // 探针：开关是开的，但 end emoji 是空白串（配置里手输空格/被清空）。
+        // 空白 emoji 发给 NapCat 会得到 retcode 1400，表情既没点上也不会有任何提示。
+        for blank in ["", "   ", "\t"] {
+            let (store, _dir) = store_with(true, "100", blank);
+            let spy = Arc::new(Spy::default());
+            let call = spy_call(Arc::clone(&spy));
+            let t = CommandReactionTracker::new();
+            t.begin("t1", reaction_ctx());
+
+            finish_reactions(&call, &store, &t, "t1", true).await;
+
+            assert_eq!(
+                spy.emoji_ids(),
+                vec![json!("100")],
+                "end_emoji_id={blank:?} 属空白，finish 不得向 IM 发出该表情"
+            );
+        }
+
+        // 控制组：emoji 两侧带空格时必须被 trim 后正常发出（证明空白判定不是「一律不发」）。
+        let (store_ok, _dir_ok) = store_with(true, "100", " 200 ");
+        let spy_ok = Arc::new(Spy::default());
+        let call_ok = spy_call(Arc::clone(&spy_ok));
+        let t_ok = CommandReactionTracker::new();
+        t_ok.begin("t1", reaction_ctx());
+
+        finish_reactions(&call_ok, &store_ok, &t_ok, "t1", true).await;
+
+        assert_eq!(
+            spy_ok.emoji_ids(),
+            vec![json!("100"), json!("200")],
+            "控制组：\" 200 \" 应 trim 成 \"200\" 并正常点亮"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_skips_the_start_backfill_when_the_start_emoji_id_is_blank() {
+        // 探针：只在结尾 handled=true 的插件会走 start 补发路径。该路径的空白校验
+        // 此前只在 maybe_send_start 一侧测过，finish 侧完全没覆盖。
+        for blank in ["", "   ", "\t"] {
+            let (store, _dir) = store_with(true, blank, "200");
+            let spy = Arc::new(Spy::default());
+            let call = spy_call(Arc::clone(&spy));
+            let t = CommandReactionTracker::new();
+            t.begin("t1", reaction_ctx());
+
+            finish_reactions(&call, &store, &t, "t1", true).await;
+
+            assert_eq!(
+                spy.emoji_ids(),
+                vec![json!("200")],
+                "start_emoji_id={blank:?} 属空白，finish 不得补发 start，只能发 end"
+            );
+            for one in spy.seen() {
+                let sent = one.1["emoji_id"].as_str().unwrap_or_default();
+                assert_eq!(
+                    sent.trim(),
+                    sent,
+                    "出站 emoji_id 必须是已 trim 的干净值，实际 {sent:?}"
+                );
+                assert!(!sent.is_empty(), "不得向 IM 发出空 emoji_id");
+            }
+        }
+
+        // 控制组：start emoji 合法时补发必须发生，顺序 start → end。
+        let (store_ok, _dir_ok) = store_with(true, " 100 ", "200");
+        let spy_ok = Arc::new(Spy::default());
+        let call_ok = spy_call(Arc::clone(&spy_ok));
+        let t_ok = CommandReactionTracker::new();
+        t_ok.begin("t1", reaction_ctx());
+
+        finish_reactions(&call_ok, &store_ok, &t_ok, "t1", true).await;
+
+        assert_eq!(
+            spy_ok.emoji_ids(),
+            vec![json!("100"), json!("200")],
+            "控制组：合法的 \" 100 \" 应补发成功且排在 end 之前"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_with_an_unknown_trace_id_never_reaches_the_transport() {
+        // 探针：tracker 里根本没有这条 trace（孤儿 trace_id / 已被前一次 finish take 走）。
+        // 既有测试只在调用之后断言 tracker 为空，从未在调用之前传一个不存在的 trace。
+        // 这条早退分支一旦被改成 unwrap()，panic 会沿 dispatch_inner（L315 的直接 .await）
+        // 打穿整条消息处理链，所以必须用具体期望值锁住「零出站」。
+        let (store, _dir) = store_with(true, "100", "200");
+        let spy = Arc::new(Spy::default());
+        let call = spy_call(Arc::clone(&spy));
+        let t = CommandReactionTracker::new();
+
+        for orphan in ["never-begun", "   ", ""] {
+            finish_reactions(&call, &store, &t, orphan, true).await;
+            assert_eq!(spy.count(), 0, "孤儿 trace {orphan:?} 必须零出站调用");
+            assert!(
+                t.take(orphan).is_none(),
+                "孤儿 trace {orphan:?} 不得在 tracker 里留下任何条目"
+            );
+        }
+
+        // 非空跑证明：同一个 tracker / store / call 处理一条真实 trace 必须正常两次点亮。
+        t.begin("real", reaction_ctx());
+        finish_reactions(&call, &store, &t, "real", true).await;
+        assert_eq!(
+            spy.emoji_ids(),
+            vec![json!("100"), json!("200")],
+            "同一夹具处理真实 trace 必须 start → end，证明前面的零出站来自守卫而非夹具失效"
+        );
+
+        // 重复 finish 同一条 trace 等价于孤儿（上下文已被 take 掉），同样必须静默。
+        finish_reactions(&call, &store, &t, "real", true).await;
+        assert_eq!(spy.count(), 2, "同一条 trace 第二次 finish 不得重复点亮");
+    }
+}

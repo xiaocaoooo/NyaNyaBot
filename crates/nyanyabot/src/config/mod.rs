@@ -1330,3 +1330,88 @@ mod tests {
         );
     }
 }
+
+/// 第十三轮定点补测：`apply_config_patch` 对**错类型取值**的契约。
+///
+/// 既有唯一的 patch 测试 `config_patch_preserves_unrelated_fields` 只喂正确类型
+/// （`refresh_interval: 3`、`global_sleep_timeout: 42`），从未喂过字符串 / null /
+/// 布尔 / 对象 / 数组 / 浮点。本模块补的正是这条空白：数值字段收到错类型时必须
+/// **保持旧值**，既不能被写成 0，也不能因此被 `ensure_defaults` 改写成默认值。
+///
+/// 这里刻意**不**断言「显式传 0 → 被兜底成默认值」那条路径：那属于「用户意图被
+/// 静默改写且无任何错误反馈」的缺陷面，不该用绿色测试为现状背书。
+#[cfg(test)]
+mod patch_type_guard_tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    /// 走完整生产链：patch → `store.update`（内部 `ensure_defaults` L726 + 落盘 L727）→ 读回。
+    /// WebUI 的 `api_config_put` 用的就是这条路径，所以断言必须落在落盘后的值上。
+    fn patched(webui_refresh_interval: Value, global_sleep_timeout: Value) -> (i64, i32) {
+        let dir = tempdir().expect("tempdir");
+        let store = Store::new(dir.path()).expect("store");
+        store.load_or_create_default().expect("默认配置");
+        // 基线设成一对既非默认、又远离 0 的可识别值：
+        // 默认值是 refresh_interval=1 / global_sleep_timeout=60（均由 ensure_defaults 兜底），
+        // 于是「变 0」与「被改回默认值」两种失败模式都能和期望值区分开。
+        store
+            .update(|cfg| {
+                cfg.webui.refresh_interval = 7;
+                cfg.global_sleep_timeout = 42;
+            })
+            .expect("写入基线");
+
+        let mut next = store.get();
+        apply_config_patch(
+            &mut next,
+            &json!({
+                "webui": {"refresh_interval": webui_refresh_interval},
+                "global_sleep_timeout": global_sleep_timeout,
+            }),
+        )
+        .expect("错类型 patch 不得让整次保存失败（当前契约：逐字段忽略）");
+        let saved = store.update(|cfg| *cfg = next).expect("落盘");
+        (saved.webui.refresh_interval, saved.global_sleep_timeout)
+    }
+
+    #[test]
+    fn wrong_typed_numeric_patch_keeps_the_previous_value() {
+        // 探针：六种错类型形态。`as_i64()` 对它们一律返回 None，`if let` 不绑定，
+        // 字段必须停在 7 / 42。若有人把守卫写成 `.unwrap_or(0)`，这里会读到
+        // 0 经 `ensure_defaults` 变回的 1 / 60（或者干脆是 0），两种都得变红。
+        for (bad_refresh_interval, bad_timeout, label) in [
+            (json!("30"), json!("42"), "字符串"),
+            (Value::Null, Value::Null, "null"),
+            (json!(true), json!(false), "布尔"),
+            (json!({"v": 30}), json!({"v": 42}), "对象"),
+            (json!([30]), json!([42]), "数组"),
+            (json!(30.0), json!(42.0), "浮点字面量"),
+        ] {
+            let (interval, timeout) = patched(bad_refresh_interval, bad_timeout);
+            assert_eq!(
+                interval, 7,
+                "{label} 形式的 refresh_interval 必须被忽略并保持旧值 7，实际 {interval}"
+            );
+            assert_eq!(
+                timeout, 42,
+                "{label} 形式的 global_sleep_timeout 必须被忽略并保持旧值 42，实际 {timeout}"
+            );
+        }
+    }
+
+    #[test]
+    fn right_typed_numeric_patch_still_wins() {
+        // 控制组：证明上一轮的「保持旧值」不是「patch 什么都不做」。
+        // 同一条链路喂正确类型，值必须真的写进去并活过 ensure_defaults。
+        let (interval, timeout) = patched(json!(9), json!(33));
+        assert_eq!(
+            interval, 9,
+            "正确类型的 refresh_interval 必须落到 9，实际 {interval}"
+        );
+        assert_eq!(
+            timeout, 33,
+            "正确类型的 global_sleep_timeout 必须落到 33，实际 {timeout}"
+        );
+    }
+}
