@@ -22,8 +22,7 @@ use tokio::sync::RwLock;
 /// （小于同组内 400 KB 的波动），即**内存收益测不出来**。
 /// 字面量正则的编译结果恒定，不存在运行期变化，故共享是安全的。
 static ECHO_CMD_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"^/?echo\s+(.+)$")
-        .expect("`^/?echo\\s+(.+)$` 是字面量正则，编译不可能失败")
+    regex::Regex::new(r"^/?echo\s+(.+)$").expect("`^/?echo\\s+(.+)$` 是字面量正则，编译不可能失败")
 });
 use tracing_subscriber::EnvFilter;
 
