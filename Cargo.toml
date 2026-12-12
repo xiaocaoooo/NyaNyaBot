@@ -8,6 +8,7 @@ members = [
     "crates/nyanyabot-plugin-e2efull",
     "crates/nyanyabot-plugin-cron",
     "crates/nyanyabot-plugin-configdump",
+    "crates/nnb-spine-spike",
     "crates/xtask",
 ]
 default-members = ["crates/nyanyabot"]
