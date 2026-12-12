@@ -174,17 +174,18 @@ python3 scripts/check-test-discipline.py <基线REF>     # 例：4fded79
 ### 全量扫描的结果与噪音来源（不要重复踩）
 
 用同一套解析扫 `.agents/docs` 全部文档，共 **548 处锚点**：**508 处 ✓**、34 处是散文里的
-缩写（`main.rs`、`mod.rs` 这类同名歧义，**在散文里可接受**，因此本脚本只用于守
+缩写（main.rs、mod.rs 这类同名歧义，**在散文里可接受**，因此本脚本只用于守
 `state-and-handoff.md`，**不接进 `ci-test.sh`**）、**真错只有 1 处**：
-`responsibility-boundary.md` 曾引用不存在的 `protocol/satori/translate.rs`
-（satori 侧目录下只有 `api.rs` / `mod.rs` / `response.rs`，已更正为带函数名的准确描述）。
+`responsibility-boundary.md` 曾引用不存在的 protocol/satori/translate.rs
+（satori 侧目录下只有 api.rs、mod.rs、response.rs 三个文件，已更正为带函数名的准确描述）。
 
 扫描时必须先加的四条抑制规则，否则噪音会盖掉真信号：
 
-1. 举例用名（`foo.rs`、`bar/mod.rs` 等）跳过。
+1. 举例用名（foo.rs、bar/mod.rs 这类）跳过。**本文档描述这些举例时同样不加反引号**，
+   否则写文档的人会被自己的门禁绊住 —— 这个坑已经踩过一次。
 2. `/tmp/...` 路径跳过（那是临时实验文件，本就不该在仓库里）。
 3. **外部项目路径**跳过（如 `packages/napcat-onebot/...` 属于 NapCat，不在本工作区）。
-4. **crate 相对写法**要能展开：`e2efull/src/main.rs` 实为
+4. **crate 相对写法**要能展开：形如 e2efull/src/main.rs 的简写实为
    `crates/nyanyabot-plugin-e2efull/src/main.rs`（历史文档大量这样写）。
 
 ## 七、恢复执行的确切步骤
