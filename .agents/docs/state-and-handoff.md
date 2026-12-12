@@ -307,3 +307,46 @@ BASE=<基线> REPO="$WT" TARGET_FILES=<目标文件> bash scripts/converge-host.
 
 **动手前先确认磁盘**：`df -m /Volumes/xiaocaooooDisk`。低于约 6 GiB 时不要跑
 `clippy --all-targets` 或 e2e 全量，会 ENOSPC。
+
+## 八、D-2 已修复（本轮，§三 第 3 项关闭）
+
+**状态**：`crates/nyanyabot/src/pluginhost/process.rs` 的 `traces` 写锁不再跨 `tokio::spawn` 持有，
+且中毒后**恢复 + warn**而非全线停摆。实现走的是 §三 原方案（`match write()` +
+`PoisonError::into_inner()`），**没有换成 `parking_lot`** —— spike 实测证明那会把"响亮地坏掉"
+换成"安静地读到半更新状态"，对本问题是倒退。
+
+**红→绿证据（时序由协调者全程盯住，不是执行方自报）**：
+
+```
++15  / -0    只加测试
++143 / -0    测试写完 → 跑红（先存 diffstat-before-red.log）
++240 / -50   改生产实现
++291 / -97   改写旧表征测试
++331 / -123  最终
+
+红  test end_trace_recovers_after_the_traces_lock_is_poisoned ... FAILED
+    panicked at process.rs:192:29: called `Result::unwrap()` on an `Err` value: PoisonError { .. }
+    test result: FAILED. 57 passed; 1 failed; 891 filtered out
+绿  test result: ok. 58 passed; 0 failed; 891 filtered out        （总数两次都是 949）
+```
+
+**旧表征测试的处理**（这是最容易出事的一处）：`end_trace_holds_the_traces_lock_..._poisons_it_when_that_panics`
+**改名**为 `end_trace_does_not_poison_the_traces_lock_when_the_spawn_panics`，断言**反转并变强**
+（`traces_poisoned` ⇒ `!traces_poisoned`，另加"后续事件仍能投递"与"表已清空"两条）。
+**没有删除、没有改回旧行为** —— 原名描述的是缺陷，修好后继续用它就是撒谎。
+
+### 本轮新确立的一条验收规矩：文件指纹
+
+第一次独立复跑时四门全绿，但**跑完后发现文件指纹变了**（`6a08267… → 26ce222…`）——
+执行方在我验证期间又动了代码，于是那份 949 绿灯**覆盖范围说不清，当场作废**。
+重跑加了指纹前后比对后才拿到一致结果（`26ce222605… == 26ce222605…`）。
+
+⇒ **规矩：凡是"别人还在改文件、我同时跑验证"的场景，验证必须以
+`git hash-object <文件>` 前后各取一次作前提；两次不同就重跑。**
+这是"已过时的绿灯不是绿灯"的可执行版本 —— 之前我只是说自己会注意，现在有了机械检查。
+
+### 反向验收提醒（给下一个读文档的人）
+
+`verify-prod-untouched.py` 的期望值**取决于任务性质**：
+铺测试轮次要 `RC=0`（证明没碰生产码）；**改行为的轮次要 `RC=1`**（证明真的碰了）。
+**不看清任务性质就照着绿灯判，这个门就是废的。**
