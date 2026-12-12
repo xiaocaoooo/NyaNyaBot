@@ -1,23 +1,28 @@
 # 会话状态与交接（铺测试量项目）
 
 本文是当前阶段的唯一交接入口。被打断、换人或换会话时，先读本文再动手。
-最后更新：`59088a2` 提交后。
+最后更新：`65c6a50` 推送后（PR #29 已开、其 CI 已 SUCCESS）。
 
 ## 一、版本与提交状态
 
 | 项 | 值 |
 |---|---|
 | 工作树 | `../NyaNyaBot-wt`（分支 `review-fixes`） |
-| 本地 HEAD | `59088a2`（第十三轮测试） |
-| 上一个提交 | `c96598f`（插件单二进制合并方案调研） |
-| `origin/main` | `4fded79`（PR #28 的合并提交） |
-| 本地相对 `origin/main` | **领先 2、落后 1**（落后的是 GitHub 生成的 merge commit） |
+| 本地 HEAD | `65c6a50` |
+| 远端 `review-fixes` | **与本地一致**（`git ls-remote` 实测 `65c6a504…`） |
+| `origin/main` | `4fded79`；本地**领先 15、落后 0** |
+| 开放 PR | **#29**（`MERGEABLE`，GitHub 的「完整测试（格式 / clippy / 单元 + 集成 e2e）」已 `SUCCESS`） |
+| spike 分支 | `spike/single-binary-plugin-host` @ `42a7abb`（**已推远端，不应合入主干**） |
 | 工作区 | 干净 |
 
-**推远端前必须先 `git merge origin/main`**（把 `4fded79` 收进来），否则 PR 会显示 out-of-date。
+⚠ **本仓库的 `git branch -r` 只列出 `origin/main`**（拉取 refspec 只跟踪主干），所以
+`git rev-parse origin/review-fixes` 会得到空值——**这不是"没推上去"的证据**。要确认推送是否
+落地，用 `git ls-remote --heads origin | grep <分支>` 或 `gh pr view <N> --json headRefOid`。
+我差点因此误报了一次"推送失败"。
 
-已合并进主干的成果（PR #28）：宿主 lib 476 → 941、Connect `NyaNyaBotConnect/src/main.rs` 0 → 21 测、e2e 34 场景、
-六个插件 crate 4 → 100 测、两个门禁工具的假绿缺陷修复。`59088a2` 之后为 947。
+已合并进主干的成果（PR #28）：宿主 lib 476 → 941、Connect `NyaNyaBotConnect/src/main.rs` 0 → 21 测、
+e2e 34 场景、六个插件 crate 4 → 100 测、两个门禁工具的假绿缺陷修复。
+`review-fixes` 上为 **947**（第十三轮 +6），另有 echo 的 `LazyLock` 改动与锚点检查脚本。
 
 ## 二、验收工具链现状
 
@@ -43,22 +48,36 @@
 **注意**：`../testkit/` 不在任何 git 仓库内。若要长期保住在，需授权把它纳入仓库
 （建议放 `scripts/`，属新增文件）。
 
-## 三、等用户决策的事项（均未开工）
+## 三、当前待决策事项
 
-1. **磁盘**：`/Volumes/xiaocaooooDisk` 仅剩约 3.5 GiB；`target/debug/incremental` 单独占 3.5 GiB。
-   清它即可恢复，属删除操作，未获授权前不动。
-2. **推远端 + 开新 PR**：本地领先 2 个提交未推。全局规矩是未明确说明不 push。
-3. **插件"一插件一二进制"合并**：结论与三个选项见 `design-single-plugin-binary-host.md`。
-   协调者推荐 **A**（放弃合并，改做 `handle()` 超时与 D-2 写锁中毒修复）。
-4. **D-3 触发日志盲区**：需先给 `Recorder` 开一条可观察缝（生产改动）才能把"失败被记成成功"
+**已关闭的两项**（原列于此，避免被重复追问）：磁盘 —— 用户拒绝了协调者清理 `target/` 的请求，
+明确"只能清理本会话产生的内容"，此后未再动；可用空间后来自行恢复到约 82 GiB（**非本会话清理**）。
+推送与 PR —— 已推 `review-fixes`、已开 **PR #29**（其 CI `SUCCESS`）、spike 分支已推但不应合入。
+
+1. **插件"一插件一二进制"合并**（**数字已更正，需你重新决策**）：
+   - **能省内存，且比我先前报的多**：5 插件负载下 25552 → 8608 KB（**省 16.5 MiB**）、
+     8 插件 41264 → 9712 KB（**省 30.8 MiB**）。协调者独立复跑 `u2.py` 得出，
+     与 spike 报告吻合（它的 69% vs 我的 66.3%）。
+   - **原文"天花板 8.8 MB"作废**，错因是负载基线未 `AttachHost`、插件早退。
+   - **没有捷径**：曾以为"改 1-2 行 `LazyLock` 可白省 1,894 KB/插件"，**已被单变量 A/B 否证**
+     （实测 0-42 KB/插件，小于组内 400 KB 波动）。收益全部来自进程合并本身。
+   - **代价**：必须改跨仓共享的 `nyanyabot-proto`（两个工作树共用、无原子回滚）。
+   - 协调者建议仍是**不合并**，先修下面两项 —— 但这次是基于正确数字的建议。
+2. **`handle()` 无超时**（三处锚点已核实，见 `design-single-plugin-binary-host.md`）：属生产改动。
+3. **高优先缺陷 D-2**：`end_trace` 写锁跨 `tokio::spawn`，一次 panic 使 `traces` 永久中毒。
+   **口径更新**：同类锁（`std::sync::RwLock` + `.unwrap()`）的中毒行为已在 spike 上**实测复现**；
+   但**生产 `end_trace` 路径本身仍未实测触发过**，不要把前者当成后者已发生。
+   **顺序硬约束：D-2 未修之前不得讨论插件进程合并。**
+4. **崩溃可观测性**：spike 实测证明 `handle()` panic **不会**让插件进程退出、半更新状态**现在也
+   驻留内存** ⇒ 现有 `try_wait()` 式的 `Crashed` 观测在 handle 路径上是失效的。要不要补观测缝？
+5. **D-3 触发日志盲区**：需先给 `Recorder` 开一条可观察缝（生产改动）才能把"失败被记成成功"
    变成红测试。选项：开缝补测 / 只登记 / 并入高优先缺陷一起修。
-5. **milky 与 satori 的四处跨协议分歧**：类型不符 id 哨兵不一致（`0` 对 63 位 FNV 正数）、
+6. **milky 与 satori 的四处跨协议分歧**：类型不符 id 哨兵不一致（`0` 对 63 位 FNV 正数）、
    `member_count` 一侧硬编码 0、`sender.role` 空串对 `"member"`、群 `group_id` 来源不同。
    选项：只锁现状 / 只统一 id 哨兵 / 全部统一。
-6. **高优先缺陷 D-2**：`end_trace` 写锁跨 `tokio::spawn`，一次 panic 使 `traces` 永久中毒，
-   此后所有 `begin_trace` 静默失败。机制已证，生产触发为静态推断，真实发生未证。
-   **顺序硬约束：D-2 未修之前不得讨论插件进程合并**（单进程模型会把影响面放大到全部插件）。
-7. **过期注释**：`crates/nyanyabot/src/protocol/milky/translate.rs:2727-2730` 的"字面量里不要放
+7. **`testkit/` 是否纳入版本控制**：`../testkit/converge-host.sh`（九道门收口脚本）**不在任何 git
+   仓库内，随时可能丢**。纳入需新增 `scripts/` 下文件。
+8. **过期注释**：`crates/nyanyabot/src/protocol/milky/translate.rs:2727-2730` 的"字面量里不要放
    不配平花括号"规避警示，其前提已在 `3674a7f` 失效。删除注释属生产文件改动，未获授权前不动。
 
 ## 四、本轮新登记、尚未修复的生产缺陷
@@ -204,6 +223,43 @@ python3 scripts/check-test-discipline.py <基线REF>     # 例：4fded79
 3. **外部项目路径**跳过（如 `packages/napcat-onebot/...` 属于 NapCat，不在本工作区）。
 4. **crate 相对写法**要能展开：形如 e2efull/src/main.rs 的简写实为
    `crates/nyanyabot-plugin-e2efull/src/main.rs`（历史文档大量这样写）。
+
+## 六之四、第 9-12 次错误（同日，全部由自己或工具当场抓出）
+
+9. **把 `NyaNyaBotConnect` 说成 git 仓库**（写进了提交信息与"规矩"）。实测
+   `git -C NyaNyaBotConnect rev-parse` 报 `not a git repository`，也没有 `.git`。
+   **讽刺点**：`verify-snapshot-untouched.py` 之所以存在就是因为它不在 git 下 —— 我知道这件事。
+   ⇒ **写进"规矩"这类长期文本的事实，也要像写结论一样当场核一遍。**
+
+10. **说"其余 5 个插件大概率同样有正则问题"**，而我自己的 grep 已经显示：只有 `echo` 用 regex
+    （其余 5 个连依赖都没声明）。⇒ **证据已在手却在结论里多走一步**，这是第 2-6 次错的同一个形状。
+
+11. **用无效实验去"推翻"别人**（差点造成第 11 次严重错）：我拿真实 echo 做前后对比，测出
+    42 KB/插件，准备据此宣布 spike 报的 1,894 KB 错 24 倍。**但我的实验根本无效** —— bench 的
+    content 前缀写死 `/spike`，echo 的正则锚定 `^/?echo`，**每次都在首字符失配并早退**，
+    热路径从未被触发。
+    ⇒ **复核比初次更要小心：第 8 次错就是把正确的东西判成错的。** 修正后的受控 A/B
+    （在能匹配的受试对象上只改编译位置）才得出"收益测不出来"的结论。
+
+12. **三次让红门形同虚设**，且第三次把不合规代码推上了 PR：
+    - `awk '{print $5}'` 按位置取列，实际列位不同 ⇒ 恒 0；
+    - zsh 里用 bash 的 `PIPESTATUS[0]` ⇒ `parameter not set`；
+    - **`cmd | head | sed; echo $?` 读的是 `sed` 的退出码**，于是 `cargo fmt --check` 明明返回 1，
+      我记录成 `RC=0` 并提交推送。
+    ⇒ **规矩（机械的，不是态度的）：退出码必须紧跟命令本身取，或重定向到文件后先看码再看输出；
+    任何经过管道后的 `$?` 都不许当门禁用；提交一律用 `&&` 串联，格式门不过走不到 commit。**
+
+## 六之五、本会话被实测推翻的判断清单（防被旧文档误导）
+
+| 曾写下的结论 | 现状 |
+|---|---|
+| 合并"省不到内存，只省磁盘"，天花板 8.8 MB | **作废**。实测 5 插件省 16.5 MiB、8 插件省 30.8 MiB |
+| `LazyLock` 白省 1,894 KB/插件，占合并收益 31.8% | **作废**。单变量 A/B 测出 0-42 KB/插件，小于组内 400 KB 波动 |
+| `handle()` panic 会使插件进程退出 / `try_wait` 能观测 Crashed | **作废**。panic 不退出进程，半更新状态现在也驻留 |
+| `apply_config_patch` 错类型会静默变 0 | **作废**。实为不绑定、保持旧值 |
+| 孤儿 trace 分支若改 unwrap 会打穿消息链 | **作废**。dispatch 已 spawn 且该分支生产不可达 |
+| `Recorder::total` 故障会"对客说记住了" | **影响面夸大**。该字段全 crate 零读取方 |
+| D-2 仅静态推断 | **部分升级**。同类锁 + unwrap 的中毒已实测复现；生产路径本身仍未实测触发 |
 
 ## 七、恢复执行的确切步骤
 
