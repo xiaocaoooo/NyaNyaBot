@@ -16,8 +16,7 @@ use tokio::sync::RwLock;
 /// 一次正则自动机。插件是常驻进程、`handle()` 是热路径，编译产物也不会被释放，
 /// 因此这部分内存是纯浪费。字面量正则的编译结果恒定，不存在运行期变化。
 static ECHO_CMD_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"^/?echo\s+(.+)$")
-        .expect("`^/?echo\\s+(.+)$` 是字面量正则，编译不可能失败")
+    regex::Regex::new(r"^/?echo\s+(.+)$").expect("`^/?echo\\s+(.+)$` 是字面量正则，编译不可能失败")
 });
 use tracing_subscriber::EnvFilter;
 
@@ -608,8 +607,14 @@ mod regex_reuse_equivalence_tests {
     #[test]
     fn shared_regex_captures_the_payload_after_the_command() {
         // 唯一可以写死期望的部分：命中时捕获的必须是命令之后的正文本身。
-        assert_eq!(grab_with_shared("echo hello world").as_deref(), Some("hello world"));
+        assert_eq!(
+            grab_with_shared("echo hello world").as_deref(),
+            Some("hello world")
+        );
         assert_eq!(grab_with_shared("/echo hi").as_deref(), Some("hi"));
-        assert_eq!(grab_with_shared("echo 中文 参数").as_deref(), Some("中文 参数"));
+        assert_eq!(
+            grab_with_shared("echo 中文 参数").as_deref(),
+            Some("中文 参数")
+        );
     }
 }
