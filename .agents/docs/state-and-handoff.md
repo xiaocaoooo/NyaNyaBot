@@ -72,6 +72,23 @@
 | `crates/nyanyabot/src/config/mod.rs:911-913` | `chat_log.queue.size` **零校验** | 可写 0 或负数；与 `trigger_log.queue_size`（`:786-789` 有校验）**不对称** |
 | `crates/nyanyabot/src/triggerlog/mod.rs:230` | `let _ = tx.try_send(rec)` **静默丢弃** | 零 warn、零 dropped 计数；同函数其余路径都有日志，只有丢数据这条路静默 |
 
+### 上述后果的核实状态（协调者逐条打开源码确认）
+
+- **回绕值确实进入聚合**：`avg_duration_ms` 的 SQL 是
+  `COALESCE(AVG(duration_ms), 0)::float8`，**没有任何 `WHERE duration_ms >= 0` 或钳位**，
+  故负的 duration_ms 会直接把均值拉低。
+- **排序确实受影响**：`let order_col = if q.sort_by == "duration_ms" { "duration_ms" }
+  else { "triggered_at" }`，回绕成负值的记录在 `DESC` 下会沉到最后一页，即
+  **"最慢的触发"恰好看不见**。顺带排除注入风险：`sort_by` 在 `:71-73` 已被白名单归一化，
+  非白名单值一律改写为 `triggered_at`，**这里没有 SQL 注入面**。
+- **列解码错误确实被吞**：`:489` 是
+  `i64::from(row.try_get::<i32, _>("duration_ms").unwrap_or(0))`，而**相邻五个字段全部用 `?`
+  传播错误** —— 唯独这一个字段静默变 0，是不对称写法。
+- **需要更正我此前的一处不精确说法**：`triggerlog` 查询失败时**并非无日志**，
+  `:251` 有 `warn!(error = %err, "triggerlog count failed")`。准确的表述是
+  **日志里有、但对客响应与"确实没有日志"完全同形状**（`return (vec![], 0)`），
+  所以问题在**可观测性契约**（API 无法区分"故障"与"空"），不在日志缺失。
+
 另有两处代码卫生问题：`dispatch/mod.rs:282` 注释"no-op unless command_reactions enabled"
 与实现不符（`begin` 无条件插入）；`dispatch/mod.rs:252-257` 是空循环死码。
 
