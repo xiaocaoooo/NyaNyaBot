@@ -28,7 +28,11 @@ e2e 34 场景、六个插件 crate 4 → 100 测、两个门禁工具的假绿�
 
 ### 仓库内脚本
 - `scripts/ci-test.sh`：六层全链（第 0 层孤儿 `.rs` → fmt → clippy `-D warnings` → 宿主
-  `--workspace` → 3.5 层 e2e 黑盒 → 第 4 层 Connect）。上次全绿：宿主 1204 + Connect 554 = 1758。
+  `--workspace` → 3.5 层 e2e 黑盒 → 第 4 层 Connect）。**上次全绿（`65c6a50`）：宿主 1212 +
+  Connect 554 = 1766，其中 e2e 黑盒 34 场景全过**；`CI_EXIT=0`、`失败与 error 行数 0`。
+  闭环核对：1212 = 上次的 1204 + 8（第十三轮 6 条 + echo 等价测试 2 条）。
+  ⚠ 该次 CI 跨两个 HEAD（跑的过程中提交了两次），但增量里 **`.rs` 文件数 = 0**
+  （只有文档与 shell/python 脚本），故结论适用于当前 HEAD 的 Rust 代码。
 - `scripts/verify-prod-untouched.py`：**已修**（`3674a7f`）。退出码 `0` 通过、`1` 检出生产码改动、
   `2` 无法可靠剥离、`3` 空集 SKIP。**关键：`0` 文件不再算通过。**
 - `scripts/verify-snapshot-untouched.py` + `scripts/_rust_lex.py`：**已修**（`24867f6`），
@@ -39,13 +43,17 @@ e2e 34 场景、六个插件 crate 4 → 100 测、两个门禁工具的假绿�
 - `scripts/check-orphan-rs.py`、`scripts/check-bash-multibyte.py`：孤儿文件与 shell 多字节陷阱检查。
 
 ### 仓库外收敛脚本（未被版本控制，易丢）
-`../testkit/converge-host.sh`：宿主收口九道门。使用方式
-`BASE=<固定基线> REPO=<工作树> TARGET_FILES=<目标文件> bash ../testkit/converge-host.sh`。
+`scripts/converge-host.sh`：宿主收口九道门（**已入仓**，`e11cb87`）。使用方式
+`BASE=<固定基线> REPO=<工作树> TARGET_FILES=<目标文件> bash scripts/converge-host.sh`。
 它修过的四处同类缺陷（都是"闸门按全仓读数、结论按单轮归因"）：
 过滤词从目标文件**自动推导**且退化即 `FATAL`；第⑤/⑥/⑨门区分**目标内 / 目标外**，
-不再把并行工作算成本轮违规。
+不再把并行工作算成本轮违规；基线必须显式指定否则退化成自我比对；必须用 bash 运行
+否则 zsh 下分词语义不同会让门槛**静默失效**。
 
-**注意**：`../testkit/` 不在任何 git 仓库内。若要长期保住在，需授权把它纳入仓库
+**历史**：这三个脚本原先只存在于仓库外的 `../testkit/`（不在任何 git 仓库内）。
+现已**复制**入仓，**原目录 10 个文件全部保留未动**（未做任何删除）。工作树路径写成
+`${WT:-默认}` 可覆盖形式，不是硬编码。`scripts/converge-plugins.sh`、`scripts/scan-thin.py`
+同样已入仓。
 （建议放 `scripts/`，属新增文件）。
 
 ## 三、当前待决策事项
@@ -75,8 +83,8 @@ e2e 34 场景、六个插件 crate 4 → 100 测、两个门禁工具的假绿�
 6. **milky 与 satori 的四处跨协议分歧**：类型不符 id 哨兵不一致（`0` 对 63 位 FNV 正数）、
    `member_count` 一侧硬编码 0、`sender.role` 空串对 `"member"`、群 `group_id` 来源不同。
    选项：只锁现状 / 只统一 id 哨兵 / 全部统一。
-7. **`testkit/` 是否纳入版本控制**：`../testkit/converge-host.sh`（九道门收口脚本）**不在任何 git
-   仓库内，随时可能丢**。纳入需新增 `scripts/` 下文件。
+7. ~~`testkit/` 是否纳入版本控制~~ —— **已关闭**：三个脚本已复制入 `scripts/`（`e11cb87`），
+   入仓前体检 `bash -n` 与 `py_compile` 均 `RC=0`；原 `../testkit/` 目录未动。
 8. **过期注释**：`crates/nyanyabot/src/protocol/milky/translate.rs:2727-2730` 的"字面量里不要放
    不配平花括号"规避警示，其前提已在 `3674a7f` 失效。删除注释属生产文件改动，未获授权前不动。
 
@@ -274,7 +282,7 @@ git fetch origin main && git merge --no-edit origin/main
 # 冲突时注意：.agents/docs/*.md 两侧都可能改过，取并集而不是选边
 
 # 若要验收某个改动（固定基线，不用 HEAD）
-BASE=<基线> REPO="$WT" TARGET_FILES=<目标文件> bash ../testkit/converge-host.sh
+BASE=<基线> REPO="$WT" TARGET_FILES=<目标文件> bash scripts/converge-host.sh
 ```
 
 **动手前先确认磁盘**：`df -m /Volumes/xiaocaooooDisk`。低于约 6 GiB 时不要跑
