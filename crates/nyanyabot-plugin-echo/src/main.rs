@@ -13,10 +13,17 @@ use tokio::sync::RwLock;
 /// `/echo <文字>` 的命令匹配正则：首次使用时编译一次、之后复用。
 ///
 /// 此前这行 `regex::Regex::new(...)` 写在 `handle()` 内部，等于每收到一条匹配消息就重新编译
-/// 一次正则自动机。插件是常驻进程、`handle()` 是热路径，编译产物也不会被释放，
-/// 因此这部分内存是纯浪费。字面量正则的编译结果恒定，不存在运行期变化。
+/// 一次正则自动机。插件是常驻进程、`handle()` 是消息热路径，重复编译是纯粹的 CPU 浪费。
+///
+/// 注意收益口径：这是**省 CPU**，不是省内存。原先每次编译出的正则是局部变量，函数返回即
+/// 释放，并不驻留。实测（spike 分支受控 A/B，见
+/// `.agents/docs/spike-single-binary-plugin-measure.md` 附录 C）：只把编译位置改为共享实例、
+/// 其余全部不变时，5 个插件进程空载 footprint 差 **0 KB**、负载差 **42 KB/插件**
+/// （小于同组内 400 KB 的波动），即**内存收益测不出来**。
+/// 字面量正则的编译结果恒定，不存在运行期变化，故共享是安全的。
 static ECHO_CMD_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"^/?echo\s+(.+)$").expect("`^/?echo\\s+(.+)$` 是字面量正则，编译不可能失败")
+    regex::Regex::new(r"^/?echo\s+(.+)$")
+        .expect("`^/?echo\\s+(.+)$` 是字面量正则，编译不可能失败")
 });
 use tracing_subscriber::EnvFilter;
 
