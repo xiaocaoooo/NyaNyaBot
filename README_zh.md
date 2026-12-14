@@ -754,18 +754,18 @@ grep -rn '#\[tokio::test'             crates/nyanyabot/src --include='*.rs' | wc
 `xiaocaoooo/NyaNyaBotConnect`、`xiaocaoooo/nyanyabot-proto`，按 CI 目录布局改写两个 path
 依赖，安装带 `rustfmt` 与 `clippy` 的 `stable`，启动一个 PostgreSQL 服务（可选；无数据库
 时日志测试自行跳过），然后运行 `scripts/ci-test.sh`，失败时上传
-`target/debug/deps/*.log`。**CI 不构建也不推送容器镜像。**
+`target/debug/deps/*.log`。**NyaNyaBot 自身 workflow 仅运行 Rust 测试，不构建 Docker 镜像，也不推送容器镜像。**
 
 ## 9. 使用 Docker 部署
 
 ### 9.1 构建镜像
 
-本项目**没有公开发布的镜像**，请使用仓库根的 `Dockerfile` 自行构建 —— 但请先注意：当前
-提交的 `Dockerfile` 尚未考虑 `NyaNyaBotConnect` 依赖，见[下文](#92-dockerfile-没有复制-nyanyabotconnect)。
+本项目**没有公开发布的镜像**，请使用仓库根的 `Dockerfile` 自行构建。其依赖布局已修正；见
+[9.2](#92-dockerfile-依赖布局) 了解 Connect 的 `COPY` 位置与验证状态。
 
-**构建上下文是父目录，而不是本仓库。** `Dockerfile` 在上下文内以 `NyaNyaBot/...` 与
-`nyanyabot-proto` 引用路径，因此 [前置条件](#41-前置条件) 中描述的同级签出必须并列存在，
-并从它们的公共父目录发起构建：
+**构建上下文是父目录，而不是本仓库。** `Dockerfile` 在上下文内引用 `NyaNyaBot/...`、
+`nyanyabot-proto` 与 `NyaNyaBotConnect`，因此 [前置条件](#41-前置条件) 中描述的三个同级签出
+必须并列存在，并从它们的公共父目录发起构建：
 
 ```bash
 cd <父目录>          # 内含 NyaNyaBot/、nyanyabot-proto/、NyaNyaBotConnect/
@@ -802,37 +802,17 @@ docker run --rm -p 3000:3000 -p 3001:3001 \
 
 `DOCKER.md` 补充了缓存分层以及构建上下文应排除哪些文件的说明；在优化构建缓存前请先读它。
 
-### 9.2 `Dockerfile` 没有复制 `NyaNyaBotConnect`
+### 9.2 Dockerfile 依赖布局
 
-`Dockerfile` 只把两个仓库复制进构建树：
+`Dockerfile` 现在在两个 Rust 依赖阶段都包含 `COPY NyaNyaBotConnect /src/NyaNyaBotConnect`：
+`planner` 阶段在 `cargo chef prepare` 之前，`builder` 阶段在 `cargo chef cook` 之前。这样，
+path 依赖会位于 `crates/nyanyabot/Cargo.toml` 所要求的位置。
 
-```dockerfile
-COPY nyanyabot-proto /src/nyanyabot-proto
-COPY NyaNyaBot      /src/NyaNyaBot
-```
+构建上下文仍必须包含三个同级仓库 `NyaNyaBot`、`nyanyabot-proto` 和 `NyaNyaBotConnect`，
+详见[9.1](#91-构建镜像)。该 Dockerfile 依赖布局已由 [AmiaBotHana PR #2 的 Docker build workflow](https://github.com/xiaocaoooo/AmiaBotHana/pull/2)
+（[run 49311107035](https://github.com/xiaocaoooo/AmiaBotHana/actions/runs/49311107035)，耗时 23m52s）已成功完成完整 Compose build。NyaNyaBot 自身 workflow 仅运行 Rust 测试，不构建 Docker 镜像（见[CI](#85-ci)）。
 
-但宿主 crate 声明了 `nyanyabot-connect = { path = "../../../NyaNyaBotConnect" }`，在
-`/src/NyaNyaBot/crates/nyanyabot` 中该路径解析到 `/src/NyaNyaBotConnect` —— 没有任何
-`COPY` 会创建这个目录。**因此按现状执行的 `docker build` 会失败**，失败点在 Cargo 解析
-依赖图时（`planner` 阶段的 `cargo chef prepare`，发生在任何编译之前）。
-
-请精确理解这一结论的适用范围：它来自在**同层级目录布局**上用 `cargo metadata` 做的复现
-—— 不含 `NyaNyaBotConnect` 的布局会报
-`failed to load manifest for dependency 'nyanyabot-connect'` / `No such file or directory`，
-而在 `/src` 层级补上该目录后同样的布局可以成功。**未执行过完整的 `docker build`。**
-
-同一组实验也支持显而易见的修法，但该修法**同样没有经过真实镜像构建验证**：把
-`NyaNyaBotConnect` 一并纳入构建上下文并复制到另外两个仓库旁边，例如在 `planner` 与
-`builder` 两个阶段都加入
-
-```dockerfile
-COPY NyaNyaBotConnect /src/NyaNyaBotConnect
-```
-
-（这相当于 CI 通过签出该仓库并改写路径所达到的效果）。另一种做法是像
-`.github/workflows/ci.yml` 为 CI 所做的那样，为容器构建改写该 path。
-
-另需注意 `DOCKER.md` 仍把这次构建成描述为只需要同级 `nyanyabot-proto`，两份文件互相矛盾；
+另需注意 `DOCKER.md` 仍把这次构建描述为只需要同级 `nyanyabot-proto`，两份文件互相矛盾；
 请以 `crates/nyanyabot/Cargo.toml` 为准。
 
 ## 10. 已知限制
@@ -840,13 +820,11 @@ COPY NyaNyaBotConnect /src/NyaNyaBotConnect
 以下是关于「如何使用本项目」的外部事实，不是内部缺陷清单：
 
 - **必须要有一份同级三仓库。** 只签出本仓库无法构建：workspace 需要 `../nyanyabot-proto`，
-  宿主 crate 还需要 `../../../NyaNyaBotConnect`，它是本仓库的同级目录。CI 能过是因为它
-  签出了全部三份并改写了两个路径。
-- **按当前提交的 `Dockerfile`，`docker build` 会失败**，原因是它只把 `nyanyabot-proto` 与
-  `NyaNyaBot` 复制进构建树，而宿主 crate 仍需要位于 `/src/NyaNyaBotConnect` 的
-  `NyaNyaBotConnect`。细节、证据的确切范围（同层级目录布局下的 `cargo metadata` 复现，
-  **未跑完整 `docker build`**）以及建议新增的 `COPY` 行（也未经真实镜像构建验证），
-  见 [9.2](#92-dockerfile-没有复制-nyanyabotconnect)。
+  宿主 crate 还需要 `../../../NyaNyaBotConnect`，它是本仓库的同级目录。Docker 构建上下文必须
+  包含 `NyaNyaBot`、`nyanyabot-proto` 与 `NyaNyaBotConnect`。CI 能过是因为它签出了全部三份
+  并改写了两个路径。
+- **NyaNyaBot 本仓 CI 不包含 Docker build。** 完整 Compose build 已由 [AmiaBotHana PR #2 的 Docker build workflow](https://github.com/xiaocaoooo/AmiaBotHana/pull/2)
+  （[run 49311107035](https://github.com/xiaocaoooo/AmiaBotHana/actions/runs/49311107035)）成功验证；本仓 CI 仅运行测试，详见[CI](#85-ci)。
 - **`DOCKER.md` 与 `Dockerfile`、`Cargo.toml` 互相矛盾。** `DOCKER.md` 仍称该构建只需要
   同级 `nyanyabot-proto`，并且描述了一个 monorepo 根 `.dockerignore`。当构建上下文为父目录
   时，Docker 只读取 `<上下文>/.dockerignore`，若该文件不存在，文档中所列的排除项（包括构建

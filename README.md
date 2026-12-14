@@ -800,21 +800,21 @@ scenarios. There are no documentation tests.
 repository, `xiaocaoooo/NyaNyaBotConnect` and `xiaocaoooo/nyanyabot-proto`, rewrites the
 two path dependencies for the CI directory layout, installs `stable` with `rustfmt` and
 `clippy`, starts a PostgreSQL service (optional; log tests skip without it), then runs
-`scripts/ci-test.sh` and uploads `target/debug/deps/*.log` on failure. **CI does not build
-or publish a container image.**
+`scripts/ci-test.sh` and uploads `target/debug/deps/*.log` on failure. **NyaNyaBot's own workflow
+runs Rust tests only; it does not build Docker images or publish container images.**
 
 ## 9. Deployment with Docker
 
 ### 9.1 Building the image
 
 There is **no published image** for this project. Build the image yourself from the
-`Dockerfile` in the repository root - and note first that the `Dockerfile` as committed
-does not yet account for the `NyaNyaBotConnect` dependency, [see below](#92-the-dockerfile-does-not-copy-nyanyabotconnect).
+`Dockerfile` in the repository root. Its dependency layout has been corrected; see
+[9.2](#92-dockerfile-dependency-layout) for the Connect `COPY` steps and verification status.
 
 **The build context is the parent directory, not the repository.** The `Dockerfile`
-references paths inside the context as `NyaNyaBot/...` and `nyanyabot-proto`, so all the
-sibling checkouts described in [Prerequisites](#41-prerequisites) must be present next to
-each other and the build must be invoked from their common parent:
+references `NyaNyaBot/...`, `nyanyabot-proto`, and `NyaNyaBotConnect` inside the context, so
+all three sibling checkouts described in [Prerequisites](#41-prerequisites) must be present
+next to each other and the build must be invoked from their common parent:
 
 ```bash
 cd <parent>            # contains NyaNyaBot/, nyanyabot-proto/, NyaNyaBotConnect/
@@ -854,38 +854,18 @@ docker run --rm -p 3000:3000 -p 3001:3001 \
 `DOCKER.md` adds notes about cache layering and about which files the build context should
 exclude; read it before optimising your build cache.
 
-### 9.2 The `Dockerfile` does not copy `NyaNyaBotConnect`
+### 9.2 Dockerfile dependency layout
 
-The `Dockerfile` copies exactly two repositories into the build tree:
+The `Dockerfile` now includes `COPY NyaNyaBotConnect /src/NyaNyaBotConnect` in both Rust
+dependency stages: in `planner`, before `cargo chef prepare`, and in `builder`, before
+`cargo chef cook`. This places the path dependency where `crates/nyanyabot/Cargo.toml`
+expects it.
 
-```dockerfile
-COPY nyanyabot-proto /src/nyanyabot-proto
-COPY NyaNyaBot      /src/NyaNyaBot
-```
-
-but the host crate declares `nyanyabot-connect = { path = "../../../NyaNyaBotConnect" }`,
-which inside `/src/NyaNyaBot/crates/nyanyabot` resolves to `/src/NyaNyaBotConnect` - a
-directory no `COPY` creates. **`docker build` as written therefore fails** when Cargo
-resolves the dependency graph (at `cargo chef prepare` in the `planner` stage, before any
-compilation).
-
-Scope of that claim, stated precisely: it comes from reproducing the same directory layout
-with `cargo metadata` on a synthetic tree - the layout without `NyaNyaBotConnect` fails with
-`failed to load manifest for dependency 'nyanyabot-connect'` / `No such file or directory`,
-and the same layout with the directory added at the `/src` level succeeds. **A full
-`docker build` has not been executed.**
-
-The same experiment supports the obvious fix, though it too is **not verified by a real
-image build**: put `NyaNyaBotConnect` into the build context and copy it next to the other
-two, for instance
-
-```dockerfile
-COPY NyaNyaBotConnect /src/NyaNyaBotConnect
-```
-
-in both the `planner` and `builder` stages (mirroring what the CI job achieves by checking
-the repository out and rewiring the paths). Alternatively rewire the path for the container
-build the way `.github/workflows/ci.yml` does for CI.
+The build context must still include the three sibling repositories `NyaNyaBot`,
+`nyanyabot-proto`, and `NyaNyaBotConnect`, as shown in [9.1](#91-building-the-image). The corrected Dockerfile dependency layout was verified by a successful full Compose build in
+the [AmiaBotHana PR #2 Docker build workflow](https://github.com/xiaocaoooo/AmiaBotHana/pull/2)
+([run 49311107035](https://github.com/xiaocaoooo/AmiaBotHana/actions/runs/49311107035), 23m52s).
+NyaNyaBot's own workflow runs Rust tests only and does not build Docker images (see [CI](#85-ci)).
 
 Note also that `DOCKER.md` still describes this build as needing only the sibling
 `nyanyabot-proto`, so the two files disagree; trust `crates/nyanyabot/Cargo.toml`.
@@ -896,14 +876,13 @@ These are facts about using the project, not defects in it:
 
 - **The three sibling repositories are required.** A checkout of this repository alone
   cannot build: the workspace needs `../nyanyabot-proto` and the host crate needs
-  `../../../NyaNyaBotConnect`, which is a sibling of this repository. CI works because it
-  checks all three out and rewires the two paths.
-- **`docker build` fails as committed**, because the `Dockerfile` copies only
-  `nyanyabot-proto` and `NyaNyaBot` into the build tree while the host crate still needs
-  `NyaNyaBotConnect` at `/src/NyaNyaBotConnect`. Details, the exact scope of the evidence
-  (`cargo metadata` on a reproduced directory layout, **no full `docker build` was run**)
-  and a suggested `COPY` line, all unverified by a real image build, are in
-  [9.2](#92-the-dockerfile-does-not-copy-nyanyabotconnect).
+  `../../../NyaNyaBotConnect`, which is a sibling of this repository. The Docker build
+  context must contain `NyaNyaBot`, `nyanyabot-proto`, and `NyaNyaBotConnect`. CI works
+  because it checks all three out and rewires the two paths.
+- **NyaNyaBot's own workflow runs Rust tests only and does not build Docker images.** The
+  [AmiaBotHana PR #2 Docker build workflow](https://github.com/xiaocaoooo/AmiaBotHana/pull/2)
+  completed a full Compose build successfully ([run 49311107035](https://github.com/xiaocaoooo/AmiaBotHana/actions/runs/49311107035),
+  23m52s); see [CI](#85-ci) for the NyaNyaBot workflow.
 - **`DOCKER.md` and the `Dockerfile` disagree with `Cargo.toml`.** `DOCKER.md` still
   describes the build as needing only the sibling `nyanyabot-proto`, and it describes a
   monorepo root `.dockerignore`. With the build context set to the parent directory Docker
