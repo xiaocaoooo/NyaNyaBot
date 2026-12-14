@@ -800,8 +800,8 @@ scenarios. There are no documentation tests.
 repository, `xiaocaoooo/NyaNyaBotConnect` and `xiaocaoooo/nyanyabot-proto`, rewrites the
 two path dependencies for the CI directory layout, installs `stable` with `rustfmt` and
 `clippy`, starts a PostgreSQL service (optional; log tests skip without it), then runs
-`scripts/ci-test.sh` and uploads `target/debug/deps/*.log` on failure. **NyaNyaBot's own CI
-runs tests only; it does not execute a Docker build or build/publish a container image.**
+`scripts/ci-test.sh` and uploads `target/debug/deps/*.log` on failure. **NyaNyaBot's own workflow
+runs Rust tests only; it does not build Docker images or publish container images.**
 
 ## 9. Deployment with Docker
 
@@ -864,8 +864,8 @@ expects it.
 The build context must still include the three sibling repositories `NyaNyaBot`,
 `nyanyabot-proto`, and `NyaNyaBotConnect`, as shown in [9.1](#91-building-the-image). The corrected Dockerfile dependency layout was verified by a successful full Compose build in
 the [AmiaBotHana PR #2 Docker build workflow](https://github.com/xiaocaoooo/AmiaBotHana/pull/2)
-([run 49311107035](https://github.com/xiaocaoooo/AmiaBotHana/actions/runs/49311107035)).
-NyaNyaBot's own CI remains test-only and does not include a Docker build (see [CI](#85-ci)).
+([run 49311107035](https://github.com/xiaocaoooo/AmiaBotHana/actions/runs/49311107035), 23m52s).
+NyaNyaBot's own workflow runs Rust tests only and does not build Docker images (see [CI](#85-ci)).
 
 Note also that `DOCKER.md` still describes this build as needing only the sibling
 `nyanyabot-proto`, so the two files disagree; trust `crates/nyanyabot/Cargo.toml`.
@@ -879,10 +879,10 @@ These are facts about using the project, not defects in it:
   `../../../NyaNyaBotConnect`, which is a sibling of this repository. The Docker build
   context must contain `NyaNyaBot`, `nyanyabot-proto`, and `NyaNyaBotConnect`. CI works
   because it checks all three out and rewires the two paths.
-- **NyaNyaBot's own CI does not include a Docker build.** A full Compose build was verified
-  successfully by the [AmiaBotHana PR #2 Docker build workflow](https://github.com/xiaocaoooo/AmiaBotHana/pull/2)
-  ([run 49311107035](https://github.com/xiaocaoooo/AmiaBotHana/actions/runs/49311107035)); see
-  [CI](#85-ci) for the NyaNyaBot workflow.
+- **NyaNyaBot's own workflow runs Rust tests only and does not build Docker images.** The
+  [AmiaBotHana PR #2 Docker build workflow](https://github.com/xiaocaoooo/AmiaBotHana/pull/2)
+  completed a full Compose build successfully ([run 49311107035](https://github.com/xiaocaoooo/AmiaBotHana/actions/runs/49311107035),
+  23m52s); see [CI](#85-ci) for the NyaNyaBot workflow.
 - **`DOCKER.md` and the `Dockerfile` disagree with `Cargo.toml`.** `DOCKER.md` still
   describes the build as needing only the sibling `nyanyabot-proto`, and it describes a
   monorepo root `.dockerignore`. With the build context set to the parent directory Docker

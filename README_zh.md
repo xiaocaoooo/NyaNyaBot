@@ -754,7 +754,7 @@ grep -rn '#\[tokio::test'             crates/nyanyabot/src --include='*.rs' | wc
 `xiaocaoooo/NyaNyaBotConnect`、`xiaocaoooo/nyanyabot-proto`，按 CI 目录布局改写两个 path
 依赖，安装带 `rustfmt` 与 `clippy` 的 `stable`，启动一个 PostgreSQL 服务（可选；无数据库
 时日志测试自行跳过），然后运行 `scripts/ci-test.sh`，失败时上传
-`target/debug/deps/*.log`。**NyaNyaBot 本仓 CI 仅运行测试，不执行 Docker build，也不构建或推送容器镜像。**
+`target/debug/deps/*.log`。**NyaNyaBot 自身 workflow 仅运行 Rust 测试，不构建 Docker 镜像，也不推送容器镜像。**
 
 ## 9. 使用 Docker 部署
 
@@ -810,7 +810,7 @@ path 依赖会位于 `crates/nyanyabot/Cargo.toml` 所要求的位置。
 
 构建上下文仍必须包含三个同级仓库 `NyaNyaBot`、`nyanyabot-proto` 和 `NyaNyaBotConnect`，
 详见[9.1](#91-构建镜像)。该 Dockerfile 依赖布局已由 [AmiaBotHana PR #2 的 Docker build workflow](https://github.com/xiaocaoooo/AmiaBotHana/pull/2)
-（[run 49311107035](https://github.com/xiaocaoooo/AmiaBotHana/actions/runs/49311107035)）成功完成完整 Compose build 验证。NyaNyaBot 本仓 CI 仍仅运行测试，不包含 Docker build（见[CI](#85-ci)）。
+（[run 49311107035](https://github.com/xiaocaoooo/AmiaBotHana/actions/runs/49311107035)，耗时 23m52s）已成功完成完整 Compose build。NyaNyaBot 自身 workflow 仅运行 Rust 测试，不构建 Docker 镜像（见[CI](#85-ci)）。
 
 另需注意 `DOCKER.md` 仍把这次构建描述为只需要同级 `nyanyabot-proto`，两份文件互相矛盾；
 请以 `crates/nyanyabot/Cargo.toml` 为准。
