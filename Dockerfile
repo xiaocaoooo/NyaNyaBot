@@ -28,6 +28,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=nyanyabot-cargo-regis
 
 FROM chef AS planner
 COPY nyanyabot-proto /src/nyanyabot-proto
+COPY NyaNyaBotConnect /src/NyaNyaBotConnect
 COPY NyaNyaBot /src/NyaNyaBot
 WORKDIR /src/NyaNyaBot
 RUN cargo chef prepare --recipe-path /recipe.json
@@ -40,8 +41,9 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
  && apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates
 
-# Path dep must exist during cook (workspace path = ../nyanyabot-proto).
+# Path deps must exist during cook: ../nyanyabot-proto and ../../../NyaNyaBotConnect.
 COPY nyanyabot-proto /src/nyanyabot-proto
+COPY NyaNyaBotConnect /src/NyaNyaBotConnect
 COPY --from=planner /recipe.json /src/NyaNyaBot/recipe.json
 WORKDIR /src/NyaNyaBot
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=nyanyabot-cargo-registry,sharing=locked \
